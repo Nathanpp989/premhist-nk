@@ -21,6 +21,7 @@ param(
     [string]$AlsoPackage,
     [Alias("Force")]
     [switch]$Yes,
+    [switch]$IgnoreStrangers,
     [switch]$WhatIfOnly
 )
 
@@ -101,10 +102,36 @@ if ($hits.Count -gt 0) {
 # failed the checks for files that were sitting in the folder they had just unzipped. A fixed list
 # has to be edited every time a file is added, and nothing fails when it is forgotten - so there
 # is no fixed list anywhere in here now.
+# VERIFY.txt ships a generated manifest of every file in this bundle. Reading it costs nothing
+# and it is regenerated with the bundle, so it cannot go stale the way a fixed list in this
+# script would - which was the argument against a fixed list, and is answered by using the
+# manifest instead.
+#
+# Why this matters: $src is $PSScriptRoot, and the plan below was "every file beside me". Run
+# from the folder you unzipped, that is right. Run from a Downloads folder where an older bundle
+# had been extracted loose, it swept 112 files - Steam, Docker, a DICOM viewer MSI, twenty
+# imaging archives - into the install root, and the orchestrator files it copied were the stale
+# ones. It reported success throughout.
+$manifest = @{}
+$vpath = Join-Path $src "VERIFY.txt"
+if (Test-Path $vpath) {
+    foreach ($line in (Get-Content $vpath)) {
+        if ($line -match '^(\S+)\s+[0-9a-f]{16}\s+\d+\s*$') {
+            $manifest[($matches[1] -replace '/', '\')] = $true
+        }
+    }
+}
+$manifest["VERIFY.txt"] = $true                             # excluded from its own table
+
 $plan = @()
+$strangers = @()
 $skipRoot = @("apply-patch.ps1", "VERIFY.txt")              # this script, and the manifest
 foreach ($f in Get-ChildItem $src -File) {
     if ($skipRoot -contains $f.Name) { continue }
+    if ($manifest.Count -gt 1 -and -not $manifest.ContainsKey($f.Name)) {
+        $strangers += $f.Name
+        continue
+    }
     $plan += , @($f.Name, $InstallRoot)
 }
 if ($orchDst) {
@@ -126,6 +153,18 @@ if ($orchDst) {
 if (Test-Path (Join-Path $src "tools")) {
     foreach ($t in Get-ChildItem (Join-Path $src "tools") -File) {
         $plan += , @("tools\$($t.Name)", (Join-Path $InstallRoot "tools"))
+    }
+}
+# mcp\ : the MCP adapter's folder. Added here when ph_mcp_describe.py was written - the
+# enumeration above covers the folders that existed when it was written, and a NEW folder still
+# needs a line. The unplanned-file NOTE below is what caught that, which is the whole reason it
+# prints rather than staying silent.
+#
+# NOTE ph_mcp_server.py is NOT shipped or copied: it is PremHist's own file, and overwriting it
+# would discard any change made to it since. It is edited in place instead, further down.
+if (Test-Path (Join-Path $src "mcp")) {
+    foreach ($m in Get-ChildItem (Join-Path $src "mcp") -File -Filter *.py) {
+        $plan += , @("mcp\$($m.Name)", (Join-Path $InstallRoot "mcp"))
     }
 }
 # This script and the manifest are copied into tools\ as a record of what was applied: VERIFY.txt
@@ -162,6 +201,25 @@ if ($orchDst) {
     Write-Host "       Every Describe module will be SKIPPED (they are listed above). Find it with:"
     Write-Host "         Get-ChildItem -Recurse -Filter calc_scope.py `"$InstallRoot`" | Select FullName"
 }
+# A file beside this script that the manifest does not name means this is not the folder the
+# bundle was unzipped into. Refusing is the whole point: the alternative is what happened before.
+if ($strangers.Count -gt 0) {
+    Write-Host ""
+    Write-Host "  STOP: $($strangers.Count) file(s) here are not part of this bundle." -ForegroundColor Red
+    foreach ($u in ($strangers | Select-Object -First 12)) { Write-Host "       $u" -ForegroundColor Yellow }
+    if ($strangers.Count -gt 12) { Write-Host "       ... and $($strangers.Count - 12) more" -ForegroundColor Yellow }
+    Write-Host ""
+    Write-Host "  That means this folder is not where the bundle was unzipped - most likely it is" -ForegroundColor Yellow
+    Write-Host "  a Downloads folder, and the files above would be copied into the install root."
+    Write-Host "  Unzip the bundle into an empty folder and run it from there:"
+    Write-Host '      Expand-Archive -Force "<the .zip>" "$env:USERPROFILE\r28"' -ForegroundColor Cyan
+    Write-Host '      powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\r28\premhist-qa-patched\apply-patch.ps1"' -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "  -IgnoreStrangers copies only the bundle's own files and leaves these alone."
+    if (-not $IgnoreStrangers) { exit 1 }
+    Write-Host "  -IgnoreStrangers: carrying on with the bundle's own files." -ForegroundColor Cyan
+}
+
 Write-Host ""
 Write-Host "  will copy $($plan.Count) file(s):"
 foreach ($p in $plan) { Write-Host ("    {0,-44} -> {1}" -f $p[0], $p[1]) }
@@ -227,6 +285,54 @@ foreach ($p in $plan) {
 Write-Host ""
 Write-Host "  copied $copied file(s); replaced $backedUp, backed up to $backup" -ForegroundColor Green
 
+# ---- register the Describe tools in PremHist's own MCP adapter -------------------------------
+#
+# ph_mcp_server.py belongs to PremHist, not to this bundle, so it is edited in place rather than
+# replaced: shipping a copy would silently discard anything changed in it since. Two small
+# insertions, both idempotent - run this twice and the second run reports "already registered".
+function Add-QaDescribeToMcp([string]$dir, [string]$label) {
+    $server = Join-Path $dir "ph_mcp_server.py"
+    if (-not (Test-Path $server)) { return $null }
+    $text = Get-Content -Raw -Encoding UTF8 $server
+    if ($text -match "ph_mcp_describe") {
+        Write-Host "  $label ph_mcp_server.py already registers the Describe tools" -ForegroundColor DarkGray
+        return $true
+    }
+    $importAnchor = "import ph_mcp_displays"
+    $registerAnchor = "ph_mcp_calcs.register(mcp, error=error, guard=_guard)"
+    if (($text -notmatch [regex]::Escape($importAnchor)) -or
+        ($text -notmatch [regex]::Escape($registerAnchor))) {
+        Write-Host "  NOTE $label ph_mcp_server.py does not look like the one this patch expects;" -ForegroundColor Yellow
+        Write-Host "       the Describe tools were NOT registered. Add by hand:" -ForegroundColor Yellow
+        Write-Host "         import ph_mcp_describe" -ForegroundColor Yellow
+        Write-Host "         ph_mcp_describe.register(mcp, error=error, guard=_guard)" -ForegroundColor Yellow
+        return $false
+    }
+    Copy-Item -Force $server (Join-Path $backup "ph_mcp_server.py")
+    $reg = @"
+$registerAnchor
+# Describe's two read-only diagnostics (no model call, nothing written). Guarded: an install
+# without the Describe engines, or with a half-copied patch, must still start this adapter.
+try:
+    ph_mcp_describe.register(mcp, error=error, guard=_guard)
+except Exception as _e:  # pragma: no cover - reported, never fatal to the adapter
+    print(f"[PremHist MCP] describe tools not registered: {type(_e).__name__}: {_e}", file=sys.stderr)
+"@
+    $text = $text.Replace($importAnchor, "import ph_mcp_describe`n$importAnchor")
+    $text = $text.Replace($registerAnchor, $reg)
+    [System.IO.File]::WriteAllText($server, $text, (New-Object System.Text.UTF8Encoding $false))
+    Write-Host "  $label ph_mcp_server.py: Describe tools registered (backed up)" -ForegroundColor Green
+    return $true
+}
+
+$mcpDir = Join-Path $InstallRoot "mcp"
+if (Test-Path (Join-Path $mcpDir "ph_mcp_server.py")) {
+    [void](Add-QaDescribeToMcp $mcpDir "")
+} elseif (Test-Path (Join-Path $src "mcp\ph_mcp_describe.py")) {
+    Write-Host "  NOTE no mcp\ph_mcp_server.py under the install, so the Describe MCP tools" -ForegroundColor Yellow
+    Write-Host "       were not registered (the module is copied and does nothing until they are)." -ForegroundColor Yellow
+}
+
 if ($AlsoPackage) {
     if (-not (Test-Path (Join-Path $AlsoPackage "Setup.cmd"))) {
         Write-Host "  NOTE -AlsoPackage '$AlsoPackage' has no Setup.cmd; skipped." -ForegroundColor Yellow
@@ -240,7 +346,8 @@ if ($AlsoPackage) {
             if ($skipRoot -contains $f.Name) { continue }
             Copy-Item -Force $f.FullName (Join-Path $AlsoPackage $f.Name); $n++
         }
-        foreach ($pair in @(@("describe\orchestrator", "*.py"), @("describe", "*.py"), @("tools", "*"))) {
+        foreach ($pair in @(@("describe\orchestrator", "*.py"), @("describe", "*.py"),
+                            @("mcp", "*.py"), @("tools", "*"))) {
             $from = Join-Path $src $pair[0]
             $to = Join-Path $AlsoPackage $pair[0]
             if (-not (Test-Path $from)) { continue }
@@ -249,6 +356,7 @@ if ($AlsoPackage) {
                 Copy-Item -Force $f.FullName (Join-Path $to $f.Name); $n++
             }
         }
+        [void](Add-QaDescribeToMcp (Join-Path $AlsoPackage "mcp") "package:")
         Get-ChildItem -Recurse -File $AlsoPackage | Unblock-File -ErrorAction SilentlyContinue
         Write-Host "  package at $AlsoPackage patched too: $n file(s) (Setup.cmd will keep these)" -ForegroundColor Green
     }

@@ -42,6 +42,19 @@ jobs:
       - name: Audit the catalog, and compare the generated files
         run: bash tools/ci-glyph-catalog.sh
 
+      # 342 assertions over 15 parts of the code, in about two seconds. No services, no network,
+      # no model call - so there is no reason for this not to run on every push.
+      - name: Behaviour tests
+        run: python tools/run-tests.py
+
+      # The check no test written beside a fix can make: that everything NOT meant to change
+      # still answers as it did. Needs a reference copy of the pre-patch modules - point it at
+      # whatever this repo keeps them in (a tag, a vendor/ folder, the oldest backup on a QA box).
+      # Without one it prints what it looked for and exits 0, so it never fails a build for
+      # being unconfigured.
+      - name: Differential regression
+        run: python tools/diff-test.py --root . || exit 1
+
       # Catches the other half of the same problem: a generated file edited by hand. The audit
       # above compares content, this proves regeneration is a no-op on a clean tree.
       - name: Regenerating changes nothing

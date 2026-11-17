@@ -34,6 +34,7 @@ is reported as a warning rather than treated as a verdict.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -213,6 +214,130 @@ async def describe_selftest(req: Request) -> JSONResponse:
     # 5. The index cache, read after the grounding above so the numbers mean something.
     steps["index"] = _index_state()
 
+    # 5b. The topology. PremHist's asset model holds containment only; `asset_links` derives peer
+    # relations from attributes that name another element, plus an optional declared file. The
+    # index was built by the grounding above, so this is a cache hit and costs nothing.
+    async def links_check() -> Dict[str, Any]:
+        from orchestrator import asset_links as al
+        from orchestrator import calc_scope as cs
+        here = os.path.dirname(os.path.abspath(__file__))     # this file lives in describe/
+        out: Dict[str, Any] = {"declared_file": al.declared_path(here), "env": al.LINKS_ENV}
+        if steps["premhist"].get("ok"):
+            idx = await cs.build_index(ground)
+            out.update(cs.links_summary(idx))
+        else:
+            # Said, not left to inference. Without this the step answers `ok: true` and no count,
+            # which reads like a plant with no topology rather than a check that never ran - the
+            # distinction every other part of this package is careful about.
+            out["skipped"] = "PremHist could not be reached, so no topology was read"
+        return out
+
+    steps["connections"] = await _step(links_check)
+
+    # 5b-ii. The asset model and the historian disagreeing about an attribute's units. PremHist
+    # holds both - the template's declaration and the bound tag's engineering units - and
+    # compares neither. Drafting takes the tag's, which is right, so the disagreement is
+    # invisible: a person reading the model is misled, and the plant's unit convention is
+    # learned from the tags, so a tag that correctly matches the DECLARATION elsewhere is the
+    # one that gets questioned. Free here: the index is already built.
+    async def units_check() -> Dict[str, Any]:
+        from orchestrator import calc_scope as cs
+        from orchestrator.calc_authoring import _unit_class
+        out: Dict[str, Any] = {}
+        if not steps["premhist"].get("ok"):
+            out["skipped"] = "PremHist could not be reached, so no attribute units were read"
+            return out
+        idx = await cs.build_index(ground)
+        if idx is None:
+            out["skipped"] = "no plant index, so no attribute units were read"
+            return out
+        bad = idx.unit_disagreements(_unit_class)
+        out["disagreements"] = len(bad)
+        out["examples"] = [f"{d['template']}.{d['attribute']} is declared {d['declared']} "
+                           f"but {d['tag']} reports {d['actual']}" for d in bad[:5]]
+        # The standard, and what does not hold to it. An attribute read in one unit on nine
+        # assets and another on the tenth is a plant finding, not a Describe one - and until
+        # there was a standard it also made the nine unenforceable.
+        std = idx.unit_standard(_unit_class)
+        off = [(k, d) for k, d in std.items() if d["outliers"]]
+        # Firm and weak are reported apart, because they call for different things: one asset in
+        # two hundred is a plant error worth chasing, one in three is a coin toss - and only a
+        # firm standard refuses anything.
+        firm = [(k, d) for k, d in off if d.get("firm")]
+        weak = [(k, d) for k, d in off if not d.get("firm")]
+        out["standards"] = len(std)
+        out["firm_standards"] = sum(1 for _k, d in std.items() if d.get("firm"))
+        out["off_standard"] = sum(len(d["outliers"]) for _k, d in firm)
+        out["too_few_to_judge"] = sum(len(d["outliers"]) for _k, d in weak)
+        out["off_standard_examples"] = [
+            f"{d['name']} is {d['units']} on {d['count']} of {d['total']}, but "
+            f"{o['where']} reads {o['units']}"
+            for _k, d in firm[:5] for o in d["outliers"][:1]]
+        warn = []
+        if bad:
+            warn.append(f"{len(bad)} attribute(s) declare units of a different kind than the "
+                        f"tag bound to them; drafting uses the tag's")
+        if out["off_standard"]:
+            warn.append(f"{out['off_standard']} tag(s) do not hold to the unit their attribute "
+                        f"uses everywhere else")
+        if out["too_few_to_judge"]:
+            warn.append(f"{out['too_few_to_judge']} more differ, on attributes with too few "
+                        f"assets to say which reading is the right one")
+        if warn:
+            out["warning"] = "; ".join(warn)
+        return out
+
+    steps["attribute_units"] = await _step(units_check)
+
+    # 5b-iii. What this plant reads each QUANTITY in. The step above reports the standard for an
+    # attribute NAME; the guards ask a different question - what does this plant read a "head" or
+    # a "level" in - and nothing reported that, though it is what decides whether a binding is
+    # accepted, questioned, or (since r35) allowed to overrule the static vocabulary outright.
+    # A site reading this can see that "head: % on 4 attributes, unanimous" is why Describe
+    # accepts a head in % here and would question one in kPa. Computed from the same rows and the
+    # same helper the guards use, so the report cannot drift from the behaviour.
+    async def convention_check() -> Dict[str, Any]:
+        from orchestrator import calc_scope as cs
+        from orchestrator import thresholds as thr
+        from orchestrator.calc_authoring import _unit_class, MIN_OVERRIDE_SUPPORT
+        out: Dict[str, Any] = {}
+        if not steps["premhist"].get("ok"):
+            out["skipped"] = "PremHist could not be reached, so no convention was read"
+            return out
+        idx = await cs.build_index(ground)
+        if idx is None:
+            out["skipped"] = "no plant index, so no convention was read"
+            return out
+        conv = cs.plant_conventions(idx, _unit_class, MIN_OVERRIDE_SUPPORT)
+        out["quantities"] = len(conv)
+        out["unanimous"] = sum(1 for c in conv if c["unanimous"])
+        out["split"] = sum(1 for c in conv if not c["unanimous"])
+        out["min_support_to_override"] = MIN_OVERRIDE_SUPPORT
+        out["examples"] = [
+            f"{c['quantity']}: {', '.join(c['units'])} on {c['support']} attribute(s)"
+            + ("" if c["unanimous"] else " - split, so it settles nothing")
+            for c in conv[:8]]
+        split = [c for c in conv if not c["unanimous"]]
+        if split:
+            out["warning"] = (
+                f"{len(split)} quantity word(s) are read in more than one dimension here "
+                f"({', '.join(c['quantity'] for c in split[:5])}); Describe will not question a "
+                f"binding in either, because a split plant states no convention")
+        return out
+
+    steps["plant_convention"] = await _step(convention_check)
+
+    # 5c. The data-backed check on a draft. State only: the pass itself runs beside a draft, and
+    # the selftest makes no model call, so there is nothing to draft here.
+    async def evidence_check() -> Dict[str, Any]:
+        from orchestrator import calc_evidence as ce
+        return {"enabled": ce.enabled(), "window": ce.window(),
+                "dry_run": ce.dry_run_enabled(), "budget_s": ce.budget_s(),
+                "reads_available": {k: callable(getattr(ground, k, None))
+                                    for k in ("calcs", "frames", "dry_run_calc")}}
+
+    steps["evidence"] = await _step(evidence_check)
+
     # 6. Ollama: reachable, and is the configured model actually pulled?
     async def ollama_check() -> Dict[str, Any]:
         import asyncio
@@ -231,9 +356,30 @@ async def describe_selftest(req: Request) -> JSONResponse:
     if steps["ollama"].get("ok") and steps["ollama"].get("model_pulled") \
             and not steps["ollama"].get("exact_tag"):
         warnings.append("the configured model matches only by base name, not by exact tag")
+    try:
+        from orchestrator import semantic_grounding as sem
+        from orchestrator.settings import get_settings
+        st = get_settings()
+        steps["semantic"] = {"ok": True, **sem.cache_stats(),
+                             "embed_model": st.ollama_embed_model,
+                             "chat_model": st.ollama_model}
+        if sem.enabled() and st.ollama_embed_model == st.ollama_model:
+            warnings.append("semantic grounding is on but ORCH_OLLAMA_EMBED_MODEL is unset, so it "
+                            "is embedding with the chat model; pull a purpose-built embedder "
+                            "(nomic-embed-text) and set it for usable similarity")
+    except Exception:                                    # noqa: BLE001
+        pass
     if steps["calcs"].get("truncated"):
         warnings.append("the plant index was truncated: this plant is larger than the index cap, "
                         "so Describe reasons about part of it")
+    # A topology that is configured and quietly ignored is the failure asset_links exists to
+    # avoid, so an unresolved reference is said out loud rather than left in the step's numbers.
+    conn = steps.get("connections") or {}
+    if conn.get("unresolved"):
+        warnings.append(f"{conn['unresolved']} asset connection(s) name something that is not an "
+                        f"element, so they are not in the topology: {'; '.join(conn.get('examples') or [])}")
+    if conn.get("truncated"):
+        warnings.append("the asset topology hit its cap, so part of it is not grounded")
 
     return rc.answer({"ok": ok, "kind": "selftest", "steps": steps, "warnings": warnings,
                       "model_call_made": False, "wrote_anything": False},

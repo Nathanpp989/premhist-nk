@@ -31,7 +31,26 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse as _FastAPIJSONResponse
+
+
+class JSONResponse(_FastAPIJSONResponse):
+    """A JSON response that SAYS it is UTF-8.
+
+    FastAPI's default media type is bare `application/json`. JSON is UTF-8 by RFC 8259 and the
+    type takes no charset parameter, so that is correct - and Windows PowerShell 5.1, which is
+    the client this package is tested from, falls back to Latin-1 when no charset is declared.
+    Every em-dash in every note then arrives as three characters:
+
+        "off - set ORCH_CALC_DRY_RUN=1"        becomes   "off \u00e2\u20ac\u201d set ..."
+        "3 x its longest normal gap"           becomes   "3 \u00c3\u2014 its longest ..."
+
+    The engine's own text is full of em-dashes, arrows and units like m3/h written properly, so
+    this corrupted the readback, the notes and the refusal reasons - the exact sentences this
+    package spends every round making precise - and only for the client a person actually uses.
+    Declaring the charset costs nothing and every other client ignores it."""
+
+    media_type = "application/json; charset=utf-8"
 
 # PremHist API.md §10.1 / §11.1: 1-64 visible ASCII, no leading or trailing space.
 USER_RE = re.compile(r"^[\x21-\x7e](?:[\x20-\x7e]{0,62}[\x21-\x7e])?$")
@@ -44,6 +63,13 @@ STATUS: Dict[str, int] = {
     "too_broad": 422,
     "needs_limits": 422,
     "llm_unavailable": 503,
+    # A BUG IS NOT A REFUSAL. Both engines wrap drafting in a never-raises guard, and until now
+    # that guard answered `no_draft` - the same code, and the same 422, as a considered "I can't
+    # draft that". Four defects this stretch hid in exactly that gap: a NameError from a constant
+    # written from memory, an AttributeError from a typo behind a module alias, a TypeError from a
+    # wrong-arity call, and a constant shadowed 800 lines from its reader. Each one served every
+    # request as an ordinary refusal and nothing could tell. 500 says what it is.
+    "internal_error": 500,
     "scope_proposal": 200,
     "choose_scope": 200,
 }
@@ -150,6 +176,9 @@ def answer(result: Dict[str, Any], *, request_id: str, started: float) -> JSONRe
             envelope("bad_request", "the engine returned something that is not a result",
                      request_id=request_id), status_code=400)
     out = dict(result)
+    # The traceback is for the log on this machine, never for the answer: PremHist's viewer shows
+    # `reason` to whoever asked, and a stack trace is not something to put in front of an operator.
+    out.pop("traceback", None)
     out.setdefault("request_id", request_id)
     out["route_seconds"] = round(time.monotonic() - started, 3)
     status = 200 if out.get("ok") else STATUS.get(str(out.get("code")), 400)

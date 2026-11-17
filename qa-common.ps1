@@ -378,7 +378,7 @@ function Show-QaLogTail([string]$root, [string]$name, [int]$lines = 12) {
     foreach ($f in @((Join-Path $root "logs\$name.err.log"), (Join-Path $root "logs\$name.log"))) {
         if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
             Write-Host "  --- last lines of $f" -ForegroundColor DarkGray
-            Get-Content $f -Tail $lines | ForEach-Object { Write-Host "  | $_" -ForegroundColor DarkGray }
+            Get-Content $f -Tail $lines -Encoding UTF8 | ForEach-Object { Write-Host "  | $_" -ForegroundColor DarkGray }
         }
     }
 }
@@ -426,6 +426,11 @@ function Start-QaDescribe([string]$root, $cfg) {
         PREMALYTICS_PREMHIST_URL = "http://127.0.0.1:$($cfg.ports.server)"
         PREMALYTICS_PREMHIST_USER = $(if ($env:USERNAME) { $env:USERNAME } else { "qa" })
     }
+    # The dry run is the ONE call in this package that is not read-only: PremHist keeps the run's
+    # id so approve can quote it. It is off unless asked for, and it is passed through here
+    # explicitly rather than relied on being inherited, so that turning it on is a decision this
+    # function records rather than an accident of the shell it was started from.
+    if ($env:ORCH_CALC_DRY_RUN) { $envVars["ORCH_CALC_DRY_RUN"] = [string]$env:ORCH_CALC_DRY_RUN }
     # The bundled Python runs isolated (its ._pth file), so PYTHON* variables are ignored: -X utf8
     # and -B are its UTF-8 mode and no-bytecode switches.
     Start-QaPart $root "describe" $py @("-X", "utf8", "-B", "-m", "uvicorn", "describe_app:app", "--app-dir", (Join-Path $root "describe"),

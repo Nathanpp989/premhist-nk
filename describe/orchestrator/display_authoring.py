@@ -29,14 +29,45 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import inspect
 import json
+import os
 import re
+import re as _re
 import time
+import traceback as _tb
 import uuid
 from fractions import Fraction
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+# ── Timing an async helper ─────────────────────────────────────────────
+
+
+def _timed(phase: str) -> Callable[..., Any]:
+    """Count an async helper's whole run against one phase of the breakdown.
+
+    On the HELPER, not at its call sites. `_lookup_points` has two callers and `_suggest_semantic`
+    two, and the first version of this round wired call sites: a phase that has to be re-wired
+    every time a caller is added is a phase that goes quietly missing, which is exactly how six
+    plant reads came to be counted as `other_s` for six bundles.
+
+    `finally`, so a helper that FAILED still reports the seconds it spent failing - a plant read
+    that times out is the case worth timing. `calc_scope.spent` never raises, so this cannot
+    change what it measures."""
+    def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        async def wrapper(*a: Any, **k: Any) -> Any:
+            from . import calc_scope as _cs
+            _t0 = time.monotonic()
+            try:
+                return await fn(*a, **k)
+            finally:
+                _cs.spent(phase, time.monotonic() - _t0)
+        return wrapper
+    return deco
+
 
 # ── Fixed vocabulary ───────────────────────────────────────────────────
 
@@ -304,10 +335,50 @@ _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 MAX_REQUEST_CHARS = 4000
 MAX_TAGS = 80
-MAX_ELEMENTS = 40
+MAX_IMAGE_NAMES = 40               # library names shown to the model (see _ground)
+# When a request is worth one extra round trip to read the image library. Deliberately narrow:
+# most displays never mention an image, and reading the library for all of them would add a GET
+# to every draft for nothing.
+_IMAGE_WANTED_RE = re.compile(
+    r"\b(image|images|picture|pictures|photo|photos|logo|logos|diagram|diagrams|drawing|drawings"
+    r"|background|backgrounds|p&?id|pid|schematic|schematics|icon|icons)\b", re.I)
+# Raised from 40, and settable: these decide how much of a large plant the prompt shows, and the
+# right number depends on the plant and the model's context. `order` is already built best-first
+# (named elements, then their children, then siblings, then by how many request words they hit),
+# so a higher cap shows more of an ALREADY RANKED list rather than a longer arbitrary one - which
+# is why raising this is safe where raising an unordered list would not be.
+MAX_ELEMENTS = 80
 MAX_TEMPLATES = 10
+ELEMENTS_ENV = "ORCH_DISPLAY_MAX_ELEMENTS"
+TAGS_ENV = "ORCH_DISPLAY_MAX_TAGS"
+IMAGES_ENV = "ORCH_DISPLAY_MAX_IMAGES"
+
+
+def _cap(name: str, default: int, hi: int = 4000) -> int:
+    try:
+        from . import calc_scope as _cs
+        return _cs.int_env(name, default, 1, hi)
+    except Exception:
+        return default
+
+
+def max_elements() -> int:
+    return _cap(ELEMENTS_ENV, MAX_ELEMENTS)
+
+
+def max_tags() -> int:
+    return _cap(TAGS_ENV, MAX_TAGS)
+
+
+def max_image_names() -> int:
+    return _cap(IMAGES_ENV, MAX_IMAGE_NAMES)
 MAX_PROMPT_TOKENS = 6000           # estimated as characters / 4 (design_displays §6.1)
 MAX_TRIES = 3                      # one draft + at most 2 repairs
+
+# What the person is told when the engine itself broke. Deliberately not the
+# exception: "drafting failed: KeyError: 'units'" reads like something they did.
+INTERNAL_REASON = ("something went wrong inside the Describe service; this is a defect in it, not a limit of your request or of this plant")
+
 NUM_PREDICT = 2000
 TAGS_PER_NOUN = 20
 # No repair round STARTS unless it can finish inside this, as in calc_authoring: ph-server's
@@ -346,9 +417,21 @@ _NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def name_key(s: str) -> str:
-    """PremHist's `name_key` (ph_types::point::name_key): case-insensitive (lowercase)."""
-    return (s or "").lower()
+def _as_list(v: Any) -> list:
+    """`v` when it is a list, else []. `x.get(k) or []` replaces a FALSY value, not a
+    wrong TYPE: 1.0 and True are truthy and pass straight through to the next `for`,
+    which then raises. A historian answering `attributes: 1.0` took down every draft
+    that way, served as an ordinary refusal."""
+    return v if isinstance(v, list) else []
+
+
+def name_key(s: Any) -> str:
+    """PremHist's `name_key` (ph_types::point::name_key): case-insensitive (lowercase).
+
+    Takes Any, like calc_scope.name_key does. `(s or "").lower()` assumed a string, so a symbol
+    whose `kind` came back as a list or a dict - which a model reply can do, and the fuzz sweep
+    does 583 times - raised here and was served as an ordinary refusal."""
+    return str(s if s is not None else "").lower()
 
 
 # ── The schemas the model fills (Ollama `format`) ───────────────────────
@@ -613,6 +696,9 @@ def _check_symbol(s: Any, at: str, errs: List[str], *, geometry_required: bool =
     if not isinstance(bind, list) or not all(isinstance(b, str) and b.strip() for b in bind):
         errs.append(f"{at}.bind: a list of attribute or tag names")
         bind = []
+    # `kind` is the model's word for the symbol. A list or a dict here raised "unhashable
+    # type" on this lookup, which the never-raises guard served as "I could not draft that".
+    kind = kind if isinstance(kind, str) else str(kind if kind is not None else "")
     if kind in BIND_RANGE:
         lo, hi = BIND_RANGE[kind]
         if not lo <= len(bind) <= hi:
@@ -1021,6 +1107,20 @@ class _Grounding:
         self.templates: List[Dict[str, Any]] = []
         self.notes: List[str] = []
         self.unmatched: List[str] = []                 # request nouns no search found (D5.1)
+        self.request: str = ""                         # what it was built for, for ranking rows
+        # Image library names (not sha256s). The model could never see these: the prompt listed
+        # elements, templates and tags and nothing else, while apply_props rejects any image name
+        # that is not in the library ("no image named 'X'"). So an image symbol could only succeed
+        # if the request happened to name a library entry exactly and the model echoed it
+        # character for character - and when it failed, it read as though the library were empty.
+        self.images: List[str] = []
+        # Peer relations among the grounded elements (`asset_links`). PremHist's asset model holds
+        # containment only, so nothing could tell this engine whether the pipe it is about to draw
+        # exists in the plant - or what feeds what, when the request asks for it by function
+        # ("draw the feed system for Tank 2"). Derived from the elements ALREADY read for this
+        # request, so it costs no extra round trip.
+        self.links: Any = None
+        self.link_lines: List[str] = []
 
     def element_by_path_key(self, path: str) -> Optional[Dict[str, Any]]:
         k = name_key(path).rstrip("/")
@@ -1045,8 +1145,53 @@ def _el_id(e: Dict[str, Any]) -> Any:
     return e.get("id") if e.get("id") is not None else e.get("path")
 
 
+INDEX_FALLBACK_ENV = "ORCH_DISPLAY_INDEX_FALLBACK"
+MAX_INDEX_FALLBACK = 6          # elements one unmatched noun may add to the grounding
+
+
+def _index_fallback_on() -> bool:
+    raw = (os.environ.get(INDEX_FALLBACK_ENV) or "").strip().lower()
+    return raw not in ("0", "off", "false", "no")
+
+
+async def _elements_from_index(ground: Any, nouns: Sequence[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """{noun: [element, ...]} for the nouns the plant index can place, and only those.
+
+    Matches the way a person would read a name: the noun is a whole word of the element's name,
+    its path, or its template. A bare substring would make "P-5" match every pump, and a noun
+    that matches nothing simply stays unmatched - which is the honest answer."""
+    from . import calc_scope as cs
+    idx = await cs.build_index(ground)
+    if idx is None or not getattr(idx, "elements", None):
+        return {}
+    tmpl = {t.id: getattr(t, "name", "") for t in (getattr(idx, "templates", None) or [])
+            if getattr(t, "id", None) is not None}
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for noun in nouns:
+        key = name_key(noun)
+        if not key:
+            continue
+        hits: List[Dict[str, Any]] = []
+        for e in idx.elements.values():
+            name = getattr(e, "name", "") or ""
+            path = getattr(e, "path", "") or ""
+            tname = tmpl.get(getattr(e, "template", None), "")
+            words = set(_words(f"{name} {path} {tname}"))
+            if key in {name_key(w) for w in words} or key == name_key(name):
+                hits.append({"id": getattr(e, "id", None), "name": name, "path": path,
+                             "template": getattr(e, "template", None),
+                             "template_name": tname,
+                             "attributes": list(getattr(e, "attrs", None) or [])})
+            if len(hits) >= MAX_INDEX_FALLBACK:
+                break
+        if hits:
+            out[noun] = hits
+    return out
+
+
 async def _ground(ground: Any, request: str, current: Optional[Dict[str, Any]]) -> _Grounding:
     g = _Grounding()
+    g.request = request or ""
     nouns = nouns_of(request)
 
     # Tags: one search per noun, merged, ranked by how many nouns hit (then name, then id).
@@ -1064,9 +1209,10 @@ async def _ground(ground: Any, request: str, current: Optional[Dict[str, Any]]) 
             hits[pid] = hits.get(pid, 0) + 1
     ranked = sorted(by_id, key=lambda i: (-hits[i], name_key(str(by_id[i].get("name"))),
                                           str(by_id[i].get("dataset") or ""), str(i)))
-    if len(ranked) > MAX_TAGS:
-        g.notes.append(f"the assistant was shown the {MAX_TAGS} best-matching of {len(ranked)} tags")
-    g.tags = [by_id[i] for i in ranked[:MAX_TAGS]]
+    _tags = max_tags()
+    if len(ranked) > _tags:
+        g.notes.append(f"the assistant was shown the {_tags} best-matching of {len(ranked)} tags")
+    g.tags = [by_id[i] for i in ranked[:_tags]]
 
     # Elements: every element a request word finds; the most-hit ones are "named".
     els: Dict[Any, Dict[str, Any]] = {}
@@ -1081,6 +1227,59 @@ async def _ground(ground: Any, request: str, current: Optional[Dict[str, Any]]) 
             ehits[k] = ehits.get(k, 0) + 1
     # D5.1: the nouns NOTHING in this historian matches (both searches empty), in request order.
     g.unmatched = [n for n in nouns if found.get(name_key(n), 0) == 0]
+
+    # A second chance for the unmatched nouns, against the CACHED plant index - for free.
+    #
+    # Display grounding is one `search_elements(noun)` per noun, and the historian's search is
+    # tag-oriented: an element it does not return is reported as a word this plant has nothing
+    # for, which is the leading cause of display refusals. The calc engine already holds the whole
+    # plant in an index that is now version-keyed and cached, so looking a noun up in it costs one
+    # round trip at most and usually none.
+    #
+    # This is NOT the semantic path: it is exact substring matching against real element names and
+    # paths, the same thing `search_elements` claims to do. Anything it finds genuinely exists, so
+    # grounding on it cannot invent a target. Set ORCH_DISPLAY_INDEX_FALLBACK=0 to turn it off.
+    if g.unmatched and _index_fallback_on():
+        try:
+            extra = await _elements_from_index(ground, g.unmatched)
+        except Exception:                              # noqa: BLE001 - never fatal to a draft
+            extra = {}
+        if extra:
+            for noun, rows in extra.items():
+                for e in rows:
+                    k = _el_id(e)
+                    if k not in els:
+                        els[k] = e
+                        ehits[k] = ehits.get(k, 0) + 1
+            hit_nouns = {name_key(n) for n in extra}
+            g.unmatched = [n for n in g.unmatched if name_key(n) not in hit_nouns]
+            g.notes.append("found in the plant index: " + ", ".join(sorted(extra))
+                           + " (the historian's search did not return them)")
+
+    # The image library, when the request looks like it wants one. Read only then, because it is
+    # one more round trip and most displays never mention an image. MAX_IMAGE_NAMES bounds what
+    # goes in the prompt: a library of thousands must not crowd out the tags and elements, so the
+    # ones whose names match a request word come first and the rest fill the remaining room.
+    if _IMAGE_WANTED_RE.search(request or "") and callable(getattr(ground, "images", None)):
+        try:
+            rows = await _g(ground.images) or []
+        except Exception:                              # noqa: BLE001 - never fatal to a draft
+            rows = []
+        names = [str(r["name"]) for r in rows
+                 if isinstance(r, dict) and r.get("name") and r.get("sha256")]
+        if len(names) > max_image_names():
+            # Rank by HOW MANY of the request's words a name carries, not by whether it carries
+            # any. On a library of "Unit 1 P&ID" ... "Unit 501 P&ID", every name matches the word
+            # "unit", so an any-match filter kept the first 40 and cut the very one the request
+            # named. Counting matches puts "Unit 437 P&ID" (unit + 437) above "Unit 1 P&ID".
+            words = {w.casefold() for w in _words(request or "")}
+            def _score(n: str) -> int:
+                low = n.casefold()
+                return sum(1 for w in words if w and w in low)
+            _imgs = max_image_names()
+            names = sorted(names, key=lambda n: (-_score(n), names.index(n)))[:_imgs]
+            g.notes.append(f"the assistant was shown {_imgs} of {len(rows)} library images")
+        g.images = names
 
     order: List[Dict[str, Any]] = []
     seen: set = set()
@@ -1134,9 +1333,10 @@ async def _ground(ground: Any, request: str, current: Optional[Dict[str, Any]]) 
             put(s)
     for k in sorted(ehits, key=lambda k: (-ehits[k], name_key(els[k]["path"]))):
         put(els[k])
-    if len(order) > MAX_ELEMENTS:
-        g.notes.append(f"the assistant was shown {MAX_ELEMENTS} of {len(order)} related elements")
-    g.elements = order[:MAX_ELEMENTS]
+    _els = max_elements()
+    if len(order) > _els:
+        g.notes.append(f"the assistant was shown {_els} of {len(order)} related elements")
+    g.elements = order[:_els]
     kept = {_el_id(e) for e in g.elements}
     g.named = [e for e in named if _el_id(e) in kept]
 
@@ -1161,7 +1361,95 @@ async def _ground(ground: Any, request: str, current: Optional[Dict[str, Any]]) 
     if len(want) > MAX_TEMPLATES:
         g.notes.append(f"the assistant was shown {MAX_TEMPLATES} of {len(want)} templates")
     g.templates = want[:MAX_TEMPLATES]
+    await _ground_links(g, ground, request)
     return g
+
+
+MAX_TOPOLOGY_ADD = 12           # elements one topology request may add to the grounding
+
+
+async def _ground_links(g: _Grounding, ground: Any = None, request: str = "") -> None:
+    """The peer relations among the elements this request already read.
+
+    Deliberately NOT `calc_scope.build_index`: the display engine does not otherwise build the
+    plant index, and making every display request pay ~52 round trips for a topology most plants
+    do not declare would be a poor trade. The cost here is zero reads - the attributes are already
+    in `g.elements` - and the limit is honest: an edge to an element this request did not ground
+    is not seen, so the block is never presented as the whole topology."""
+    try:
+        from . import asset_links as _al
+        from . import calc_scope as _cs
+    except Exception:
+        return
+    try:
+        els: Dict[int, Any] = {}
+        for e in g.elements:
+            if isinstance(e, dict) and isinstance(e.get("id"), int):
+                els[e["id"]] = _cs.Element(e)
+        if not els:
+            return
+        path = await _g(_al.declared_path, _describe_dir())
+        rows, err = await _g(_al.load_declared, path)
+        # A request that asks about topology ("the feed system for Tank 2") needs assets the
+        # search did not find, because what feeds a tank is a sibling and no noun in the request
+        # names it. Only then is the plant index built - a cache hit on anything but the first
+        # request of a minute, and nothing at all for a request that asks no such thing.
+        if ground is not None and _al.direction_of(request):
+            await _add_connected(g, ground, request, els, rows, err)
+        graph = _al.build(els, rows, err)
+        if not graph.links:
+            return
+        g.links = graph
+        g.link_lines = _al.lines(graph, els)
+    except Exception:
+        g.links = None
+        g.link_lines = []
+
+
+async def _add_connected(g: _Grounding, ground: Any, request: str, els: Dict[int, Any],
+                         rows: Any, err: Any) -> None:
+    """Ground the assets the request's direction reaches from the ones it named.
+
+    Bounded twice over: at most `MAX_TOPOLOGY_ADD` elements are read, and only the walk's nearest
+    hops are taken. Best effort - a plant with no topology, or an index that will not build,
+    leaves the grounding exactly as it was."""
+    from . import asset_links as _al
+    from . import calc_scope as _cs
+    idx = await _cs.build_index(ground)
+    if idx is None or not getattr(idx, "elements", None):
+        return
+    wide = _al.build(idx.elements, rows, err)
+    if not wide.links:
+        return
+    seeds = [e["id"] for e in (g.named or g.elements) if isinstance(e, dict)
+             and isinstance(e.get("id"), int)]
+    want = [i for i in _al.expand_focus(wide, seeds, request) if i not in els]
+    if not want:
+        return
+    added = 0
+    for eid in want[:MAX_TOPOLOGY_ADD]:
+        try:
+            raw = await _g(ground.element, int(eid))
+        except Exception:
+            # One element that will not read must not hide the other eleven. The loop is already
+            # bounded at MAX_TOPOLOGY_ADD, so continuing cannot run away - and `_read_elements`
+            # in calc_scope makes exactly this choice, which is the one to be consistent with.
+            continue
+        if not isinstance(raw, dict) or not raw.get("path"):
+            continue
+        els[int(eid)] = _cs.Element(raw)
+        g.elements.append(raw)
+        added += 1
+    if added:
+        g.notes.append(f"added {added} connected asset{'' if added == 1 else 's'} the request did "
+                       "not name, from the plant's recorded connections")
+
+
+def _describe_dir() -> Optional[str]:
+    try:
+        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        return None
 
 
 # ── Prompts ────────────────────────────────────────────────────────────
@@ -1336,11 +1624,14 @@ def _units_of_point(p: Dict[str, Any]) -> str:
 def _attr_line(a: Dict[str, Any]) -> str:
     v = a.get("value") or {}
     bits: List[str] = []
-    u = a.get("units") or (v.get("display_units") if isinstance(v, dict) else None)
+    # `v` is the attribute's value object as the historian returned it; it was read with .get()
+    # on the next line whatever it turned out to be.
+    v = v if isinstance(v, dict) else {}
+    u = a.get("units") or v.get("display_units")
     if v.get("kind") == "tag":
-        tag = v.get("tag") or {}
+        tag = v.get("tag") if isinstance(v.get("tag"), dict) else {}
         u = u or tag.get("eng_units")
-        bits.append("tag " + (tag.get("name") or "deleted") if not v.get("missing") else "tag deleted")
+        bits.append("tag " + str(tag.get("name") or "deleted") if not v.get("missing") else "tag deleted")
     elif v.get("kind") == "static":
         bits.append("static")
     elif v.get("kind") == "unbound":
@@ -1359,14 +1650,19 @@ def _grounding_text(g: _Grounding) -> str:
     for e in g.elements:
         line = f"- {e.get('path')} | {e.get('template_name') or 'no template'}"
         if _el_id(e) in named_ids and e.get("attributes"):
-            line += " | attributes: " + "; ".join(_attr_line(a) for a in e["attributes"] if isinstance(a, dict))
+            _ats = [a for a in (e["attributes"] if isinstance(e["attributes"], list) else [])
+                    if isinstance(a, dict)]
+            _ats, _hidden = _rank_attrs_for(_ats, g.request)
+            line += " | attributes: " + "; ".join(_attr_line(a) for a in _ats)
+            if _hidden:
+                line += f"; … and {_hidden} more not related to the request"
         lines.append(line)
     lines.append("TEMPLATES (name: attributes):")
     if not g.templates:
         lines.append("- (none)")
     for t in g.templates:
         defs = []
-        for d in t.get("attributes") or []:
+        for d in (t.get("attributes") if isinstance(t.get("attributes"), list) else []):
             if isinstance(d, dict):
                 extra = ", ".join(str(x) for x in (d.get("kind"), d.get("units"), d.get("category")) if x)
                 defs.append(f"{d.get('name')}" + (f" ({extra})" if extra else ""))
@@ -1392,6 +1688,18 @@ def _grounding_text(g: _Grounding) -> str:
                 items = sorted(st.items())
             line += " | states: " + ", ".join(f"{v}" for _, v in items)
         lines.append(line)
+    if g.link_lines:
+        # What joins what. Without it the engine draws "connect the pump to the tank" identically
+        # whether or not they are joined, and cannot answer "what feeds Tank 2" at all.
+        lines.append("")
+        lines.extend(g.link_lines)
+    if g.images:
+        # Named, never invented: an image symbol is only accepted with a name that is in the
+        # library, so the names have to be in front of the model for the symbol to be usable.
+        lines.append("")
+        lines.append(f"IMAGE LIBRARY ({len(g.images)} available, use a name EXACTLY as written):")
+        for n in g.images:
+            lines.append(f"- {n}")
     return "\n".join(lines)
 
 
@@ -1431,7 +1739,8 @@ class _Resolver:
         self.ctx_el = ctx_el
         self.ctx_attrs: Dict[str, str] = {}
         if ctx_el:
-            for a in ctx_el.get("attributes") or []:
+            for a in (ctx_el.get("attributes")
+                      if isinstance(ctx_el.get("attributes"), list) else []):
                 if isinstance(a, dict) and a.get("name"):
                     self.ctx_attrs.setdefault(name_key(a["name"]), a["name"])
         self.el_attrs: List[Tuple[str, str, str]] = []      # (key, attr name, element path)
@@ -1439,7 +1748,7 @@ class _Resolver:
         for e in g.named:
             if ctx_el is not None and _el_id(e) == ctx_id:
                 continue
-            for a in e.get("attributes") or []:
+            for a in _as_list(e.get("attributes")):
                 if isinstance(a, dict) and a.get("name"):
                     self.el_attrs.append((name_key(a["name"]), a["name"], e["path"]))
         self.tags: List[Tuple[str, Dict[str, Any]]] = [
@@ -1448,7 +1757,7 @@ class _Resolver:
         # the evidence that settles one tag name living in several datasets.
         self.bound_ids: set = set()
         for e in ([ctx_el] if ctx_el else []) + list(g.named):
-            for a in e.get("attributes") or []:
+            for a in _as_list(e.get("attributes")):
                 v = a.get("value") if isinstance(a, dict) else None
                 if isinstance(v, dict) and v.get("kind") == "tag" and v.get("point") is not None                         and not v.get("missing"):
                     self.bound_ids.add(v["point"])
@@ -1483,7 +1792,7 @@ class _Resolver:
             e = self.g.find_element(el_part)
             if e is None:
                 return None
-            attrs = [a["name"] for a in e.get("attributes") or [] if isinstance(a, dict) and a.get("name")]
+            attrs = [a["name"] for a in _as_list(e.get("attributes")) if isinstance(a, dict) and a.get("name")]
             exact = [a for a in attrs if name_key(a) == name_key(attr.strip())]
             if len(exact) == 1:
                 return self._attr_binding(e, exact[0])
@@ -1572,7 +1881,9 @@ def _binding_point_info(b: Any, res: "_Resolver") -> Tuple[Optional[str], Option
             ptype, units = p.get("point_type"), p.get("eng_units")
     elif isinstance(b, dict) and b.get("attr"):
         el = res.g.find_element(str(b["element"])) if b.get("element") else res.ctx_el
-        for a in (el or {}).get("attributes") or []:
+        _el = el if isinstance(el, dict) else {}
+        for a in (_el.get("attributes") if isinstance(_el.get("attributes"), list)
+                  else []):
             if isinstance(a, dict) and name_key(str(a.get("name"))) == name_key(str(b["attr"])):
                 v = a.get("value") or {}
                 tag = (v.get("tag") or {}) if isinstance(v, dict) else {}
@@ -1648,12 +1959,14 @@ def _binding_point_name(b: Any, res: "_Resolver") -> Optional[str]:
         return str(p.get("name")) if p is not None and p.get("name") else None
     if b.get("attr"):
         el = res.g.find_element(str(b["element"])) if b.get("element") else res.ctx_el
-        for a in (el or {}).get("attributes") or []:
+        _el = el if isinstance(el, dict) else {}
+        for a in (_el.get("attributes") if isinstance(_el.get("attributes"), list)
+                  else []):
             if isinstance(a, dict) and name_key(str(a.get("name"))) == name_key(str(b["attr"])):
                 v = a.get("value") or {}
                 if not isinstance(v, dict) or v.get("kind") != "tag":
                     return None
-                tag = v.get("tag") or {}
+                tag = v.get("tag") if isinstance(v.get("tag"), dict) else {}
                 if isinstance(tag, dict) and tag.get("name"):
                     return str(tag["name"])
                 if v.get("point") is not None:
@@ -2086,14 +2399,31 @@ def _default_llm_call(call_ollama_chat: Callable[..., Any]) -> Callable[..., Any
     (Ollama's reasoning effort; omitted for other models) — Settled at the D5 gate."""
     try:
         from .settings import get_settings
-        timeout_s = int(getattr(get_settings(), "display_authoring_timeout_s", 120))
+        timeout_s_default = int(getattr(get_settings(), "display_authoring_timeout_s", 120))
     except Exception:
-        timeout_s = 120
+        timeout_s_default = 120
 
     def call(messages: List[Dict[str, Any]], *, format: Any, model: str, temperature: float,
-             options: Dict[str, Any]) -> Any:
+             options: Dict[str, Any], timeout_s: Optional[int] = None) -> Any:
+        """`timeout_s` overrides the settings value for THIS call.
+
+        It was not a parameter here, and the repair loop passes one: r43 sizes each repair round
+        to the time actually left and hands that over as the round's own timeout. So the first
+        repair round ever to start raised
+
+            TypeError: _default_llm_call.<locals>.call() got an unexpected keyword argument 'timeout_s'
+
+        inside the loop, where the handler turns any exception into `llm_unavailable` - a 503
+        blamed on the local model for a defect in the caller. Before r43 the gate stopped the
+        round from starting at all, so the feature was merely dead; after r43 it was dead AND
+        answered 503. Four bundles.
+
+        It was invisible to the suite because every test injects its own llm_call, and a fake
+        written as `async def fn(messages, **k)` accepts anything. The test proved the argument
+        was SENT; nothing proved the shipped callee would take it."""
         extra: Dict[str, Any] = {"think": "low"} if "gpt-oss" in name_key(model or "") else {}
-        return call_ollama_chat(messages, model=model, temperature=temperature, timeout_s=timeout_s,
+        return call_ollama_chat(messages, model=model, temperature=temperature,
+                                timeout_s=int(timeout_s) if timeout_s else timeout_s_default,
                                 format=format, options=options, **extra)
 
     return call
@@ -2101,6 +2431,45 @@ def _default_llm_call(call_ollama_chat: Callable[..., Any]) -> Callable[..., Any
 
 def _sha(messages: List[Dict[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(messages, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+_REPAIR_MARGIN_S = 5.0
+_MIN_REPAIR_CALL_S = 20
+
+
+def _repair_room(seconds_left: float, slowest_call_s: float) -> Optional[int]:
+    """The timeout a retry may use, or None when it is not worth starting. The calc engine's
+    twin, and for the same reason: fitting in the budget is necessary and not sufficient. A
+    round shorter than the model has already shown it needs will time out, and a timed-out
+    round here raises _LlmUnavailable, which the caller reports as the model being unavailable
+    - after spending the whole budget to find out."""
+    room = _call_seconds_within(seconds_left)
+    if room is None:
+        return None
+    if slowest_call_s and room < slowest_call_s:
+        return None
+    return room
+
+
+def _call_seconds_within(seconds_left: float) -> Optional[int]:
+    """The per-call timeout a round may use so its worst case fits in `seconds_left`, or None.
+
+    `max_call_seconds` adds a retry on top of the timeout, so the usable timeout is smaller than
+    the time available; this inverts that rather than assuming the ratio. The calc engine has had
+    this since r43; this is the same function, for the engine r43 did not touch."""
+    if seconds_left < _MIN_REPAIR_CALL_S:
+        return None
+    try:
+        from .llm_runtime import max_call_seconds as _mcs
+    except Exception:                                # noqa: BLE001
+        return int(seconds_left)
+    for t in range(int(seconds_left), _MIN_REPAIR_CALL_S - 1, -1):
+        try:
+            if float(_mcs(t)) <= seconds_left:
+                return t
+        except Exception:                            # noqa: BLE001
+            return None
+    return None
 
 
 def _round_ceiling_s() -> float:
@@ -2133,30 +2502,68 @@ async def _ask_model(llm_call: Callable[..., Any], messages: List[Dict[str, Any]
     sent: List[Dict[str, Any]] = convo
     soft_asked = False      # a soft error (an id that is neither on the display nor added) re-asks ONCE
     fallback: Optional[Tuple[Any, List[Dict[str, Any]], int]] = None   # the valid reply before it
+    slowest_call_s = 0.0                             # what this model has actually needed, so far
     out_of_time = False
     attempt = 0
     for attempt in range(1, MAX_TRIES + 1):
-        # A repair round is only started when it can finish inside the budget. The first round
-        # always runs: without it there is nothing to answer with at all.
-        if attempt > 1 and deadline is not None and time.monotonic() + round_ceiling_s > deadline:
-            out_of_time = True
-            if fallback is not None:
-                return fallback[0], fallback[0], fallback[1], fallback[2], True
-            return None, last_parsed, sent, attempt - 1, True
+        # A repair round must be able to FINISH inside the budget, not merely start inside it.
+        #
+        # That rule was right and the arithmetic made it absolute, exactly as it did on the calc
+        # engine before r43: one round's worst case is the per-call timeout plus its retry - 162 s
+        # at the shipped 120 s - against a 150 s budget, so `now + 162 > deadline` held however
+        # fast the first call had been. r43 corrected the calc engine and left this one alone, so
+        # the display engine has never retried either. A real plant showed it plainly:
+        #
+        #   state-rule   422 no_draft  45.5s   "stopped after 1 model call(s)"
+        #   preference   422 no_draft  31.7s   "stopped after 1 model call(s)"
+        #
+        # Both had more than a hundred seconds of budget left and were refused for want of a
+        # second ask. The round is now SIZED to the time remaining and handed that as its own
+        # per-call timeout - the display `_default_llm_call` accepts one as of r48.
+        call_timeout: Optional[int] = None
+        if attempt > 1 and deadline is not None:
+            left = deadline - time.monotonic() - _REPAIR_MARGIN_S
+            room = _repair_room(left, slowest_call_s)
+            if room is None:
+                out_of_time = True
+                if fallback is not None:
+                    return fallback[0], fallback[0], fallback[1], fallback[2], True
+                return None, last_parsed, sent, attempt - 1, True
+            call_timeout = room
         sent = [dict(m) for m in convo]
         try:
-            res = llm_call(sent, format=schema, model=model, temperature=0,
-                           options={"num_predict": NUM_PREDICT})
-            if inspect.isawaitable(res):
-                res = await res
+            _kw: Dict[str, Any] = {"options": {"num_predict": NUM_PREDICT}}
+            if call_timeout is not None:
+                _kw["timeout_s"] = call_timeout
+            _c0 = time.monotonic()
+            try:
+                res = llm_call(sent, format=schema, model=model, temperature=0, **_kw)
+                if inspect.isawaitable(res):
+                    res = await res
+            finally:
+                # A call that RAISED still spent its seconds - and a backend that hangs until the
+                # timeout is the expensive case. `slowest_call_s` deliberately keeps counting
+                # successes only: it feeds _repair_room, which is asking how long a call that
+                # ANSWERS takes.
+                from . import calc_scope as _cs
+                _cs.spent("model_s", time.monotonic() - _c0)
+            slowest_call_s = max(slowest_call_s, time.monotonic() - _c0)
         except Exception as e:  # the model backend itself failed
             if fallback is not None:                   # the soft re-ask failed: keep the valid reply
                 return fallback[0], fallback[0], fallback[1], fallback[2], out_of_time
+            if attempt > 1 and last_parsed is not None:
+                # A RETRY THAT FAILS MUST NOT LOSE THE FIRST ANSWER. `fallback` holds a VALID
+                # reply, and a retry runs because the reply was NOT valid - so on the path this
+                # takes, fallback is None and this raised, which the caller reports as the model
+                # being unavailable after spending the whole budget. The model answered once.
+                return None, last_parsed, sent, attempt - 1, True
             raise _LlmUnavailable(f"{type(e).__name__}: {e}") from e
         content = _content_of(res)
         if content.strip().startswith(_OLLAMA_TIMEOUT_SENTINEL):
             if fallback is not None:
                 return fallback[0], fallback[0], fallback[1], fallback[2], out_of_time
+            if attempt > 1 and last_parsed is not None:
+                return None, last_parsed, sent, attempt - 1, True
             raise _LlmUnavailable(content.strip().splitlines()[0])
         obj, perr = _parse_reply(content)
         errs = [perr] if perr else checker(obj)
@@ -2355,8 +2762,62 @@ def _suggest(g: Optional["_Grounding"], avoid: Sequence[str] = ()) -> List[str]:
     return out[:3]
 
 
+@_timed("suggest_s")
+async def _suggest_semantic(g: Optional["_Grounding"], missing: Sequence[str],
+                            request: str = "") -> List[str]:
+    """`_suggest`, ranked by meaning instead of by shared letters, when that is switched on.
+
+    Only the refusal's suggestions are affected - nothing here reaches the model's grounding, so a
+    poor similarity score costs a poor suggestion and never a draft built on the wrong tag. Off
+    unless ORCH_SEMANTIC_GROUNDING is set; returns [] on anything less than a clean success, and
+    the caller falls back to the word-overlap list."""
+    if g is None or not missing:
+        return []
+    try:
+        from . import semantic_grounding as sem
+        if not sem.enabled():
+            return []
+        corpus: List[Tuple[str, str]] = []
+        for t in g.tags:
+            name = str(t.get("name") or "").strip()
+            if name:
+                corpus.append((f"A trend of {name}",
+                               f"{name} {t.get('description') or ''} {t.get('eng_units') or ''}"))
+        for e in list(g.named) + list(g.elements):
+            name = str(e.get("name") or "").strip()
+            if name:
+                tmpl = str(e.get("template_name") or "").strip()
+                corpus.append((f"A display of {name}" + (f" ({tmpl})" if tmpl else ""),
+                               f"{name} {tmpl} {e.get('path') or ''}"))
+        if not corpus:
+            return []
+        # Rank the REQUEST, not the bare unmatched word. `nouns_of` splits "seal flow" into
+        # "seal" and "flow", and only "seal" comes back unmatched - so ranking the missing nouns
+        # alone embeds the one word that carries least meaning, with the phrase that gave it
+        # meaning thrown away. "show me the seal flow trend" sits far closer to "discharge flow"
+        # than "seal" does. The missing nouns follow as a second term, for the case where the
+        # request is long and the missing thing is a small part of it.
+        terms: List[str] = []
+        if request and request.strip():
+            terms.append(request.strip()[:200])
+        joined = " ".join(str(m) for m in list(missing)[:3]).strip()
+        if joined and joined.casefold() not in (t.casefold() for t in terms):
+            terms.append(joined)
+        seen: set = set()
+        out: List[str] = []
+        for term in terms[:2]:                       # two terms at most: each costs embeddings
+            for label in await sem.closest_in_plant(term, corpus):
+                if label not in seen:
+                    seen.add(label)
+                    out.append(label)
+        return out[:3]
+    except Exception:                                # noqa: BLE001 - a suggestion is never fatal
+        return []
+
+
 def _fail(code: str, error: str, notes: List[str], understood: Optional[str] = None,
-          *, missing: Sequence[str] = (), suggestions: Sequence[str] = ()) -> Dict[str, Any]:
+          *, missing: Sequence[str] = (), suggestions: Sequence[str] = (),
+          reason: Optional[str] = None) -> Dict[str, Any]:
     """A failure, in the SAME shape calc_authoring._fail returns.
 
     `reason`, `missing` and `suggestions` used to be calcs-only, so a display that failed gave the
@@ -2367,9 +2828,15 @@ def _fail(code: str, error: str, notes: List[str], understood: Optional[str] = N
     there is nothing to say), so one renderer serves both.
 
     `missing` = the request's nouns nothing in this historian matched (D5.1 `unmatched`), which is
-    the display analogue of the calc engine's unmet quantities."""
+    the display analogue of the calc engine's unmet quantities.
+
+    `reason` was the one key of the four this signature did NOT accept, although the paragraph
+    above says these keys are the same on both engines: it was hardcoded to `error`. The gap went
+    unnoticed while every caller wanted the two to be identical, and surfaced the moment one did
+    not - the internal_error guard below, which raised TypeError from inside the except handler
+    that exists so this function never raises."""
     out: Dict[str, Any] = {"ok": False, "code": code, "error": error, "notes": _dedupe(notes),
-                           "reason": error, "understood": understood,
+                           "reason": reason or error, "understood": understood,
                            "missing": list(missing), "suggestions": list(suggestions)}
     return out
 
@@ -2393,11 +2860,52 @@ async def draft_display(request: str, *, ground: Any, llm_call: Optional[Callabl
     one above. A crash is the outcome most worth having on disk, and it is the one a log inside
     the drafting body would miss."""
     t0 = time.monotonic()
+    # The same recorder the calc engine uses, defined once in calc_scope rather than twice here.
+    # The display engine has three phases, not four: it never calls PremHist's validate, so
+    # `include` leaves `validate_s` off the answer instead of reporting a truthful-looking 0.
+    from . import calc_scope as _cs
+    _sp = _cs.Spend()
+    _tok = _cs.SPEND.set(_sp)
     try:
         res = await _draft_display(request, ground=ground, llm_call=llm_call, model=model,
                                    current=current, locked_ids=locked_ids, footprints=footprints)
     except Exception as e:  # noqa: BLE001 - the one place a bug becomes a visible failure
-        res = _fail("no_draft", f"drafting failed: {type(e).__name__}: {e}", [])
+        # A bug is not a refusal; see the matching guard in calc_authoring. `no_draft` here meant
+        # a crash and a considered refusal arrived as the same 422, which is how a note cap that
+        # did not exist turned every display draft into "I could not draft that" for a whole
+        # bundle without anything looking broken.
+        res = _fail("internal_error", f"drafting failed: {type(e).__name__}: {e}", [],
+                    reason=INTERNAL_REASON)
+        res["traceback"] = _tb.format_exc()
+    try:
+        _cs.SPEND.reset(_tok)
+    except Exception:                                # noqa: BLE001
+        pass
+    # Where the seconds went, on the ANSWER as well as the log. The display engine is the slower
+    # of the two in the field and was the one with no breakdown at all, so "why did that take
+    # 150 s" had to be answered by reading code.
+    # ON EVERY ANSWER, not only the ones that drafted. This used to read `if authoring is a dict`,
+    # and `_fail` builds answers that have no `authoring` at all - so a refusal, an
+    # `llm_unavailable` after the model spent the whole budget, a crash at 150 s and the
+    # band-threshold case that times out at ~162 s every run ALL carried no numbers. The failures
+    # are the expensive answers; they were the ones with nothing on them.
+    try:
+        if not isinstance(res.get("authoring"), dict):
+            res["authoring"] = {}
+        res["authoring"]["spent"] = _sp.as_dict(
+            time.monotonic() - t0,
+            include=("ground_s", "model_s", "evidence_s", "suggest_s"))
+        res["authoring"].setdefault("elapsed_s", round(time.monotonic() - t0, 3))
+    except Exception:                                # noqa: BLE001 - never costs the draft
+        pass
+    # The rule ids go on the answer as well as into the log, so a caller can see which guards
+    # spoke without reading the log file. `notes` stays a list of plain strings.
+    try:
+        fired = _cs.rules_fired(res.get("notes"))
+        if fired:
+            res["note_rules"] = fired
+    except Exception:                                # noqa: BLE001
+        pass
     try:
         cur = current if isinstance(current, dict) else None
         _dlog.record(request, {"follow_up": bool(cur and cur.get("symbols")),
@@ -2444,10 +2952,17 @@ async def _draft_display(request: str, *, ground: Any, llm_call: Optional[Callab
     follow_up = isinstance(current, dict) and bool(current.get("symbols"))
     W, H, grid = _canvas_of(current)
 
+    from . import calc_scope as _cs
+    # `finally`, not a line after the call: grounding that FAILED still spent the seconds, and a
+    # failure is the case someone times. The finally runs before the except clause's return
+    # completes, so each path records exactly once.
+    _g0 = time.monotonic()
     try:
         g = await _ground(ground, request, current if isinstance(current, dict) else None)
     except Exception as e:
         return _fail("bad_request", f"could not read PremHist to ground the request: {e}", notes)
+    finally:
+        _cs.spent("ground_s", time.monotonic() - _g0)
     internal: Dict[str, Any] = {"grounding": list(g.notes)} if g.notes else {}   # not user notes (§6.3)
     points: Dict[Any, Dict[str, Any]] = {}
     values: Dict[str, str] = {}
@@ -2465,7 +2980,7 @@ async def _draft_display(request: str, *, ground: Any, llm_call: Optional[Callab
     if est > MAX_PROMPT_TOKENS:
         return _fail("too_broad", "that matches too much of the plant to draft at once — which unit / "
                      "area do you mean?", notes, missing=g.unmatched,
-                     suggestions=_suggest(g, g.unmatched))
+                     suggestions=(await _suggest_semantic(g, g.unmatched, request)) or _suggest(g, g.unmatched))
 
     if model is None:
         try:
@@ -2542,7 +3057,8 @@ async def _draft_display(request: str, *, ground: Any, llm_call: Optional[Callab
                      "because PremHist gives up on a Describe that takes longer")
     if obj is None:
         return _fail("no_draft", "could not build that — here is what I understood", notes,
-                     _understood(last), missing=g.unmatched, suggestions=_suggest(g, g.unmatched))
+                     _understood(last), missing=g.unmatched,
+                     suggestions=(await _suggest_semantic(g, g.unmatched, request)) or _suggest(g, g.unmatched))
     if unknown_glyphs and not _equipment_of(obj):
         notes.append(f"'{unknown_glyphs[0]}' is not an equipment symbol Describe can draw — the Equipment "
                      f"palette lists the {len(GLYPHS)} it draws (pump, valve, tank, turbine, breaker, ...)")
@@ -2570,7 +3086,32 @@ async def _draft_display(request: str, *, ground: Any, llm_call: Optional[Callab
     doc = out["display"]
     if out.get("changed", True):
         doc["authoring"] = dict(authoring)
-    notes.extend(_no_match_notes(g, doc, out["placeholders"]))
+    _nm = _no_match_notes(g, doc, out["placeholders"])
+    notes.extend(_nm)
+    # ...and the words the draft did not try to bind AT ALL. `_no_match_notes` speaks only for a
+    # noun the draft reached for and could not find - it returns nothing when there are no
+    # placeholders - so a display that silently dropped part of the request came back ok=True
+    # with those words sitting in `missing` and not one note about them. On a real plant:
+    #
+    #   state-rule  "a lamp for the pump run state, red when it is Tripped"
+    #               ok=True   missing: lamp, run, Tripped   no rule fired
+    #   preference  "a trend of the pump discharge pressure"
+    #               ok=True   missing: discharge, pressure  no rule fired
+    #
+    # against `no-match`, where the same unmatched nouns DID draw four notes because the model
+    # happened to make placeholders for them. Same situation, opposite behaviour, and the quiet
+    # one is the dangerous one: an operator reads a display titled for the request and has no
+    # way to know it does not cover "run state" or "Tripped".
+    notes.extend(_unused_request_notes(g, _nm))
+    _rule_guard = _rule_threshold_guard(doc, request, g)
+    if _rule_guard:
+        notes.append(_rule_guard)
+    # Both rules learn from the same rows, and `_convention_rows` is a full pass over the plant
+    # index. It used to be built twice per draft, once inside each. Built once here instead.
+    _conv_rows = _convention_rows(g, ground)
+    notes.extend(_binding_convention_notes(doc, g, ground, request, rows=_conv_rows))
+    notes.extend(_binding_preference_notes(doc, g, ground, request, rows=_conv_rows))
+    notes.extend(_state_rule_notes(doc, g))
     checks = _self_check(doc)
     if checks:
         internal["checks"] = checks
@@ -2593,10 +3134,576 @@ async def _draft_display(request: str, *, ground: Any, llm_call: Optional[Callab
     # prose; this is the same fact in a field the viewer can render next to the placeholders
     # instead of parsing a sentence. `suggestions` stays empty - something was drawn, so there is
     # nothing to offer instead.
+    # An edit keeps the name it already has, so only a draft that is NOT a follow-up can
+    # collide. The display's own id goes along either way: a blank display that already exists
+    # and is now being described into must not be reported as a duplicate of itself.
+    evidence = None
+    if not isinstance(current, dict) or not current.get("symbols"):
+        _e0 = time.monotonic()
+        try:
+            evidence = await _display_evidence(ground, doc.get("name"), doc.get("id"), notes)
+        finally:
+            _cs.spent("evidence_s", time.monotonic() - _e0)
     return {"ok": True, "display": doc, "placeholders": out["placeholders"],
             "refused_ops": out.get("refused_ops", []), "notes": notes,
             "missing": list(g.unmatched), "suggestions": [], "authoring": authoring,
-            "seconds": round(elapsed, 3)}
+            "evidence": evidence, "seconds": round(elapsed, 3)}
+
+
+async def _display_evidence(ground: Any, name: Any, display_id: Any,
+                            notes: List[str]) -> Optional[Dict[str, Any]]:
+    """`calc_evidence.gather_display`, with its findings folded into the draft's notes.
+
+    Swallows everything, like the calc side: a display that drew is a good answer, and no name
+    lookup is worth turning it into a failure."""
+    try:
+        from . import calc_evidence as _ce
+    except Exception:
+        return None
+    try:
+        if not _ce.enabled():
+            return None
+        did = display_id if isinstance(display_id, int) and display_id else None
+        ev = await _ce.gather_display(ground, name=name, display_id=did)
+        for n in ev.get("notes") or []:
+            if isinstance(n, str) and n.strip():
+                notes.append(n)
+        return ev
+    except Exception:
+        return None
+
+
+def _bind_names(symbol: Dict[str, Any]) -> List[str]:
+    """What a symbol is bound to, by name. A bind is normalised from "Bearing Temp" to
+    {"attr": "Bearing Temp"} (or {"tag": ...}) before these checks run, so both forms count."""
+    binds = symbol.get("bind")
+    names: List[str] = []
+    for b in (binds if isinstance(binds, list) else [binds]):
+        if isinstance(b, str) and b.strip():
+            names.append(b)
+        elif isinstance(b, dict):
+            for k in ("attr", "attribute", "tag", "name"):
+                v = b.get(k)
+                if isinstance(v, str) and v.strip():
+                    names.append(v)
+                    break
+    return names
+
+
+def _bound_point(g: "_Grounding", symbol: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The point row behind a symbol's first binding - for its states and its type."""
+    names = _bind_names(symbol)
+    if not names:
+        return None
+    want = name_key(names[0])
+    tags = [t for t in (getattr(g, "tags", []) or []) if isinstance(t, dict) and t.get("name")]
+    for t in tags:
+        if name_key(str(t["name"])) == want:
+            return t
+    for e in (getattr(g, "elements", []) or []):
+        if not isinstance(e, dict):
+            continue
+        for a in (_as_list(e.get("attributes"))):
+            if not isinstance(a, dict) or name_key(str(a.get("name") or "")) != want:
+                continue
+            val = a.get("value")
+            tg = val.get("tag") if isinstance(val, dict) else None
+            # `or {}` replaces a FALSY value and not a wrong TYPE, so a historian answering
+            # `tag: true` passed a bool straight to .get. Reachable only through the state.rule
+            # guard, which is why 6,000 calls of data fuzzing aimed elsewhere never touched it.
+            tn = (tg if isinstance(tg, dict) else {}).get("name")
+            if tn:
+                for t in tags:
+                    if name_key(str(t["name"])) == name_key(str(tn)):
+                        return t
+    return None
+
+
+MAX_STATE_NOTES = 4
+
+
+def _state_rule_notes(doc: Dict[str, Any], g: "_Grounding") -> List[str]:
+    """A colour rule keyed on a state the tag never reports.
+
+    `_map_rules` passes a rule's state through as written and nothing checks it, so "red when
+    Tripped" on a pump whose states are Stopped / Starting / Running drew a lamp that can never
+    light. That is worse than having no rule: the operator believes there is an alarm colour for
+    a condition, and it will never appear. The same silence covered a state rule on a NUMERIC
+    tag, which reports no states at all.
+
+    A REPAIR since r36, not a note. The person asked for 'Tripped' and meant it, and for five
+    rounds this said so and left the rule in place - but a lamp keyed on a state its tag does not
+    report cannot light whatever anybody decides, and leaving it there makes the display read as
+    covering a condition it does not cover. So the rule is removed and the note says both which
+    states the tag CAN report and that the rule went, with how to get it back. The one case left
+    alone is a spelling that differs only in case: the state is real, the fix is obvious, and
+    guessing it would hide a real mismatch if PremHist compares exactly."""
+    out: List[str] = []
+    extra = 0
+    removed = 0
+    syms = (doc or {}).get("symbols") if isinstance(doc, dict) else None
+    if not isinstance(syms, list):
+        return out
+    for sym in syms:
+        if not isinstance(sym, dict):
+            continue
+        wanted = [str((r.get("when") or {}).get("state") or "").strip()
+                  for r in (sym.get("rules") or []) if isinstance(r, dict)
+                  and isinstance(r.get("when"), dict)
+                  and str((r.get("when") or {}).get("state") or "").strip()]
+        if not wanted:
+            continue
+        pt = _bound_point(g, sym)
+        if pt is None:
+            continue                                 # nothing known about it: say nothing
+        tag_name = str(pt.get("name") or "the tag")
+        states = pt.get("states")
+        ptype = str(pt.get("point_type") or "").strip().lower()
+        from . import calc_scope as _cs
+        for st in wanted:
+            verdict = _cs.state_verdict(states, st)
+            if verdict is None:
+                continue
+            # `resolved=True` is sound here and nowhere else in this function: `_bound_point`
+            # returned an actual point, and the `continue` above means we never get this far
+            # without one. So "no states" is what the point SAYS, not a lookup that failed.
+            note = _cs.state_note(tag_name, st, verdict, ptype, resolved=True)
+            if not note:
+                continue
+            # And REMOVE the rule, which is the part r36 added. A rule keyed on a state this tag
+            # does not report cannot ever light, whatever anyone decides about it, so leaving it
+            # in place is worse than having no rule: the operator reads the display as covering
+            # a condition it does not cover. The colour-band guard above has dropped its rule
+            # since r31 for the same reason; this one only talked. A spelling that differs in
+            # case is the exception - the state is real and the fix is obvious, so the rule is
+            # left alone and named.
+            kind = verdict[0]
+            if kind != "case":
+                rules = sym.get("rules")
+                if isinstance(rules, list):
+                    for r in [r for r in rules
+                              if isinstance(r, dict) and isinstance(r.get("when"), dict)
+                              and str(r["when"].get("state") or "").strip() == st]:
+                        rules.remove(r)
+                    if not rules:
+                        sym.pop("rules", None)
+                note = (f"{note}; that colour rule was removed, because a lamp keyed on it "
+                        f"could never light - say which state you meant and it goes back on")
+                removed += 1
+            # The cap is on what is SAID, never on what is repaired. Capping the loop itself
+            # left a rule that can never light on the display past the fourth one, with nothing
+            # saying so - while the notes above promised such rules are removed. A draft that
+            # contradicts its own note is worse than either.
+            if len(out) < MAX_STATE_NOTES:
+                out.append(_cs.note("state.rule", note))
+            else:
+                extra += 1
+    if extra:
+        out.append(_cs.note("state.rule", f"and {extra} more colour rule(s) keyed on states "
+                                          f"their tags never report, removed for the same reason"))
+    return out
+
+
+def _bound_units(g: "_Grounding", symbol: Dict[str, Any]) -> Optional[str]:
+    """The engineering units of whatever this symbol is bound to, for the anchors below. Best
+    effort: no units simply means no anchor applies, never a wrong refusal."""
+    # By the time this runs, a bind has been normalised from "Bearing Temp" to
+    # {"attr": "Bearing Temp"} (or {"tag": ...}). Reading only the string form found nothing, so
+    # no unit class reached the anchors and "red when below freezing" lost its rule at 0 degC.
+    names = _bind_names(symbol)
+    if not names:
+        return None
+    want = name_key(names[0])
+    for e in getattr(g, "elements", []) or []:
+        for a in (_as_list(e.get("attributes"))):
+            if not isinstance(a, dict):
+                continue
+            if name_key(str(a.get("name") or "")) == want:
+                u = a.get("units")
+                if not u:
+                    tg = (a.get("value") or {}).get("tag") if isinstance(a.get("value"), dict) else None
+                    u = (tg or {}).get("eng_units")
+                if u:
+                    return str(u)
+    for t in getattr(g, "tags", []) or []:
+        if not isinstance(t, dict):
+            continue
+        if name_key(str(t.get("name") or "")) == want:
+            u = t.get("eng_units") or t.get("units")
+            if u:
+                return str(u)
+    return None
+
+
+def _rule_threshold_guard(doc: Dict[str, Any], request: str, g: "_Grounding") -> Optional[str]:
+    """§10.36.20, for a display's colour rules.
+
+    "a trend of the bearing temp, red when it is hot" carries no number. The model answered it
+    with {"when": {"above": "90"}} and the display came back ok, the band drawn, nothing saying
+    where 90 came from. The calc engine had been given this rule in r26 and the display engine
+    had not - and on a display it matters more, because an operator reads a red band as "this is
+    bad" at a threshold nobody set.
+
+    The rule is DROPPED rather than the draft refused, which is what `_limit_guard` does for an
+    SQC chart's limits: a trend without its colour band is still the trend that was asked for,
+    whereas a calc body with the number taken out does not parse. Returns a note when it dropped
+    any."""
+    from . import thresholds as _thr
+
+    found = _thr.rule_thresholds(doc)
+    if not found:
+        return None
+    try:
+        from .calc_authoring import _unit_class
+    except Exception:                                # noqa: BLE001
+        # A fallback that classified everything as None used to sit here. It would have left
+        # this guard running and silently toothless - the objective anchors can only fire with
+        # a unit class - which is worse than not running it. Say nothing instead.
+        return None
+    dropped: List[str] = []
+    for item in found:
+        units = _bound_units(g, item["symbol"])
+        if not _thr.unstated([item["value"]], request, units, _unit_class(units)):
+            continue
+        rules = item["symbol"].get("rules")
+        if isinstance(rules, list) and item["rule"] in rules:
+            rules.remove(item["rule"])
+            if not rules:
+                item["symbol"].pop("rules", None)
+        dropped.append(f"{item['label']} {item['side']} {_thr.fmt_num(item['value'])}"
+                       + (f" {units}" if units else ""))
+    if not dropped:
+        return None
+    return _cs_note_band("the assistant chose colour thresholds the request did not state ("
+            + ", ".join(dropped) + "); a limit is chosen by a person, from a period of stable "
+            "operation, so the colour rules were left off - say the number and they go back on")
+
+
+
+# What the drafted display actually SHOWS, in one line.
+#
+# Every drafted display shipped with `description: None` - the model is never asked for one, and
+# nothing filled it in - so the viewer showed nothing where the explanation belongs, and a
+# display found later by somebody who did not ask for it had only its title to go on.
+#
+# Derived from the symbols rather than asked of the model, which is the whole point: a model
+# writing a description can describe what it meant to draw, and this can only describe what is
+# actually on the canvas. It needs no extra call, cannot disagree with the drawing, and costs
+# nothing when the drawing changes because it is rebuilt from it.
+# NOT `_KIND_WORDS`, which already exists further down this file and maps the other way - a
+# request's words to a symbol kind - and is read by seven places. Naming this one the same got
+# it silently shadowed at import; had it been defined second it would have broken all seven.
+_SYMBOL_KIND_WORDS = {"trend": "trend", "value": "value", "gauge": "gauge", "bar": "bar chart",
+                      "state": "state lamp", "table": "table", "text": "text", "shape": "shape",
+                      "button": "button", "equipment": "equipment"}
+MAX_DESCRIBED_NAMES = 3
+
+
+def _describe_doc(doc: Dict[str, Any]) -> Optional[str]:
+    """One plain sentence saying what this display shows, or None when there is nothing to say."""
+    syms = [s for s in _walk((doc or {}).get("symbols") or []) if isinstance(s, dict)]
+    if not syms:
+        return None
+    by_kind: Dict[str, List[str]] = {}
+    for s in syms:
+        kind = str(s.get("type") or s.get("kind") or "").strip().lower()
+        word = _SYMBOL_KIND_WORDS.get(kind, kind or "symbol")
+        label = str(s.get("label") or "").strip()
+        if not label:
+            names = _bind_names(s)
+            label = str(names[0]) if names else ""
+        by_kind.setdefault(word, [])
+        if label and label not in by_kind[word]:
+            by_kind[word].append(label)
+    parts: List[str] = []
+    for word, labels in list(by_kind.items())[:4]:
+        n = sum(1 for s in syms
+                if _SYMBOL_KIND_WORDS.get(
+                    str(s.get("type") or s.get("kind") or "").strip().lower(),
+                    str(s.get("type") or s.get("kind") or "").strip().lower() or "symbol") == word)
+        shown = labels[:MAX_DESCRIBED_NAMES]
+        more = len(labels) - len(shown)
+        head = f"{n} {word}{'' if n == 1 else 's'}"
+        if shown:
+            head += " of " + ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+        parts.append(head)
+    if not parts:
+        return None
+    out = "Shows " + "; ".join(parts)
+    tm = (doc or {}).get("time")
+    if isinstance(tm, dict) and str(tm.get("window") or "").strip():
+        out += f", over {str(tm['window']).strip()}"
+    ctx = (doc or {}).get("context")
+    if isinstance(ctx, dict):
+        where = str(ctx.get("default") or ctx.get("element") or ctx.get("template") or "").strip()
+        if where:
+            out += f", on {where}"
+    return out[:400] + "."
+
+
+def _cs_note(rule: str, text: str) -> Any:
+    """Tag a note with the rule that wrote it, from a scope that has no `_cs` to hand."""
+    try:
+        from . import calc_scope as _cs
+        return _cs.note(rule, text)
+    except Exception:                                # noqa: BLE001
+        return text
+
+def _cs_note_band(text: str) -> Any:
+    """The colour-band note, tagged with the rule that wrote it."""
+    try:
+        from . import calc_scope as _cs
+        return _cs.note("threshold.rule_band", text)
+    except Exception:                                # noqa: BLE001
+        return text
+
+def _same_quantity(a: str, b: str) -> bool:
+    """Whether two words name the same quantity, on this package's stems."""
+    try:
+        from . import calc_scope as _cs
+    except Exception:                                # noqa: BLE001
+        return name_key(a) == name_key(b)
+    return bool(set(_cs._name_tokens(a)) & set(_cs._name_tokens(b)))
+
+
+def _request_quantities(request: str, rows: Sequence[Dict[str, Any]],
+                        g: "_Grounding") -> List[str]:
+    """The quantities the request names, in the order it names them.
+
+    The symbol's label is the first signal and usually the right one, but a model that labels a
+    trend "T-301" leaves nothing to check, so the request is the fallback. Feeding it in whole
+    would re-open the problem the asset-label skip exists for - "tank" matches "Tank Level" - so
+    a word counts only when it names an ATTRIBUTE of this plant and is not itself the name of an
+    element or a template.
+
+    Deliberately NOT `_kind_classes`: the bare word "flow" has no unit kind on purpose, because
+    it is ambiguous between mass and volume. Keying on that made "the level and the flow" look
+    like a request naming ONE quantity, and a correct display was questioned.
+
+    Which symbol each one belongs to is decided by the caller, and only where there is no
+    choice to make."""
+    try:
+        from . import calc_scope as _cs
+    except Exception:                                # noqa: BLE001
+        return None
+    attr_tokens: set = set()
+    for r in rows or []:
+        if isinstance(r, dict) and r.get("name"):
+            attr_tokens |= set(_cs._name_tokens(str(r["name"])))
+    if not attr_tokens:
+        return None
+    found: List[str] = []
+    for w in re.findall(r"[A-Za-z][A-Za-z-]{2,}", str(request or "")):
+        st = _cs.stem(w.casefold())
+        if st not in attr_tokens:
+            continue
+        if _label_names_an_asset(w, g):              # "tank" is a template, not a quantity
+            continue
+        if st in [_cs.stem(f.casefold()) for f in found]:
+            continue
+        found.append(w)
+    return found
+
+
+MAX_PREFERENCE_NOTES = 3
+MAX_CONVENTION_NOTES = 6
+
+
+def _binding_preference_notes(doc: Dict[str, Any], g: "_Grounding", ground: Any = None,
+                              request: str = "",
+                              rows: Optional[List[Dict[str, Any]]] = None) -> List[str]:
+    """A symbol bound to one attribute when the plant has another carrying its quantity's word.
+
+    The calc engine has had this since r32 and the display engine had not - the fifth rule to be
+    written for one side only, and the one `part_registry` was built to catch. A trend labelled
+    Hardness, bound to Outlet Salinity, passes every unit check there is because ppm is ppm."""
+    out: List[str] = []
+    syms = (doc or {}).get("symbols") if isinstance(doc, dict) else None
+    if not isinstance(syms, list) or not syms:
+        return out
+    try:
+        from . import calc_scope as _cs
+    except Exception:                                # noqa: BLE001
+        return out
+    rows = _convention_rows(g, ground) if rows is None else rows
+    if not rows:
+        return out
+    seen: set = set()
+    for sym in syms:
+        if not isinstance(sym, dict):
+            continue
+        label = str(sym.get("label") or "").strip()
+        if not label or _label_names_an_asset(label, g):
+            continue
+        names = _bind_names(sym)
+        if not names:
+            continue
+        bound = names[0]
+        named = _cs.better_named(rows, label, bound)
+        key = (name_key(label), name_key(bound))
+        if not named or key in seen:
+            continue
+        seen.add(key)
+        shown = ", ".join(f"'{x}'" for x in named)
+        out.append(_cs.note("preference.name",
+                            f"'{label}' is bound to '{bound}'; this plant also has {shown}, "
+                            f"which carries that word - check it is the one you meant"))
+        if len(out) >= MAX_PREFERENCE_NOTES:
+            break
+    return out
+
+
+def _binding_convention_notes(doc: Dict[str, Any], g: "_Grounding",
+                              ground: Any = None, request: str = "",
+                              rows: Optional[List[Dict[str, Any]]] = None) -> List[str]:
+    """A symbol whose LABEL names a quantity this plant reads in one unit, bound to a tag in
+    another.
+
+    The calc engine refuses a need mapped onto the wrong dimension; the display engine had no
+    equivalent, so "Tank level" bound to a flow tag drew a trend of the wrong measurement under
+    a label that read correctly - the silent wrong answer again, this time on a screen.
+
+    It NOTES rather than unbinds. A binding the model got wrong is worth saying out loud, but
+    the label is the person's own word and the binding may be deliberate; removing it would
+    leave an empty symbol where there was a readable one."""
+    from . import thresholds as _thr
+    try:
+        from . import calc_scope as _cs
+        from .calc_authoring import _unit_class
+    except Exception:                                # noqa: BLE001
+        return []
+    syms = (doc or {}).get("symbols") if isinstance(doc, dict) else None
+    if not isinstance(syms, list) or not syms:
+        return []
+    rows = _convention_rows(g, ground) if rows is None else rows
+    if not rows:
+        return []
+    out: List[str] = []
+    seen: set = set()
+    bound = [x for x in syms if isinstance(x, dict) and x.get("bind")]
+    # Which request word belongs to which symbol. A label that names a quantity answers for its
+    # own symbol; what is left over can answer for a symbol whose label names none - but only
+    # when exactly one word and one symbol are left, because any other pairing is a guess, and a
+    # guess here is a note against a display that may be perfectly right.
+    #
+    # This used to require the request to name exactly ONE quantity, which gave up on every
+    # multi-symbol display: "the level and the flow", with one symbol labelled Tank Level and
+    # one labelled T-302, had a leftover word and a leftover symbol and still said nothing.
+    labelled = {}
+    unlabelled = []
+    for x in bound:
+        lab = str(x.get("label") or "").strip()
+        if lab and not _label_names_an_asset(lab, g):
+            labelled[id(x)] = lab
+        else:
+            unlabelled.append(x)
+    spare = [w for w in _request_quantities(request, rows, g)
+             if not any(_same_quantity(w, lab) for lab in labelled.values())]
+    from_request = spare[0] if (len(spare) == 1 and len(unlabelled) == 1) else None
+    owner = id(unlabelled[0]) if (from_request and unlabelled) else None
+    for sym in syms:
+        if not isinstance(sym, dict):
+            continue
+        label = str(sym.get("label") or "").strip()
+        if not label or _label_names_an_asset(label, g):
+            # Nothing in the label to check. If the request named one quantity and this is the
+            # only bound symbol, that is what the person asked to see.
+            if from_request and id(sym) == owner:
+                label = from_request
+            else:
+                continue
+        # A label naming an ASSET is not naming a quantity. "Tank T-301" fired this, because its
+        # word "tank" matches the attribute "Tank Level" and the symbol was bound to a flow - so
+        # a correctly built display was questioned. An identifying token (T-301, P-501) means the
+        # label refers to a thing, and so does a label that IS a grounded element or template.
+        units = _bound_units(g, sym)
+        if not str(units or "").strip():
+            continue
+        classes, raw = _thr.site_units(rows, label, _unit_class)
+        if not _thr.contradicts_site(units, _unit_class(units), classes, raw):
+            continue
+        reads = ", ".join(str(u) for u in raw[:3]) or "another unit"
+        key = (label, str(units))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(_cs.note("convention.unit",
+                            f"'{label}' is bound to a tag in {units}, and this plant reads "
+                            f"{label.lower()} in {reads} - check the binding is the one you meant"))
+    return out[:MAX_CONVENTION_NOTES]
+
+
+
+def _convention_rows(g: "_Grounding", ground: Any = None) -> List[Dict[str, Any]]:
+    """The rows the plant's unit convention is learned from, for a DISPLAY.
+
+    Prefers the plant index when a cached one exists (free, and far wider than one display's
+    grounding); otherwise the elements and tags this request already read, which cost nothing
+    either. The display engine does not build an index for this - see `peek_index`."""
+    rows: List[Dict[str, Any]] = []
+    try:
+        from . import calc_scope as _cs
+        idx = _cs.peek_index(ground) if ground is not None else None
+        if idx is not None:
+            # Held to the plant's STANDARD, like the calc side: `input_rows` reports a template
+            # attribute from its FIRST binding, so without this a display judged bindings against
+            # whichever unit happened to come first in element order.
+            try:
+                from .calc_authoring import _unit_class as _uc
+                got = idx.standard_rows(_uc)
+            except Exception:                        # noqa: BLE001
+                got = idx.input_rows()
+            if got:
+                return got
+    except Exception:                                # noqa: BLE001
+        pass
+    seen = set()
+    for e in getattr(g, "elements", []) or []:
+        if not isinstance(e, dict):
+            continue
+        for a in (_as_list(e.get("attributes"))):
+            if not isinstance(a, dict) or not a.get("name"):
+                continue
+            u = a.get("units")
+            if not u and isinstance(a.get("value"), dict):
+                u = ((a["value"].get("tag") or {}) or {}).get("eng_units")
+            k = (name_key(str(a["name"])), str(u or ""))
+            if u and k not in seen:
+                seen.add(k)
+                rows.append({"name": str(a["name"]), "units": u})
+    for t in getattr(g, "tags", []) or []:
+        if not isinstance(t, dict) or not t.get("name"):
+            continue
+        u = t.get("eng_units") or t.get("units")
+        k = (name_key(str(t["name"])), str(u or ""))
+        if u and k not in seen:
+            seen.add(k)
+            rows.append({"name": str(t["name"]), "units": u})
+    return rows
+
+
+def _label_names_an_asset(label: str, g: "_Grounding") -> bool:
+    """Whether this label is a reference to a thing rather than to a quantity."""
+    try:
+        from . import calc_scope as _cs
+        if _cs._distinct_tokens(label):              # "T-301", "P-501", "MCC-201"
+            return True
+    except Exception:                                # noqa: BLE001
+        pass
+    key = name_key(label)
+    if not key:
+        return True
+    for e in getattr(g, "elements", []) or []:
+        if not isinstance(e, dict):
+            continue
+        if name_key(str(e.get("name") or "")) == key:
+            return True
+        if name_key(str(e.get("path") or "")).rstrip("/").endswith("/" + key):
+            return True
+    for t in getattr(g, "templates", []) or []:
+        if isinstance(t, dict) and name_key(str(t.get("name") or "")) == key:
+            return True
+    return False
 
 
 async def preview_grounding(request: str, *, ground: Any, current: Optional[Dict[str, Any]] = None,
@@ -2653,6 +3760,9 @@ async def preview_grounding(request: str, *, ground: Any, current: Optional[Dict
             # "not found: <name>" placeholders, so this is the first field to read when a draft
             # arrives full of them.
             "unmatched": list(g.unmatched or []),
+            # The library names the model was shown, so "no image named 'X'" can be checked
+            # against what it actually had to choose from. Empty unless the request asked for one.
+            "images": list(g.images or []),
             "glyph_words": [list(h[0]) for h in request_glyphs(request)],
             "locked": sorted(locked),
             "notes": list(g.notes),
@@ -2683,13 +3793,16 @@ def _binding_point(b: Any, ctx_el: Optional[Dict[str, Any]], g: _Grounding) -> A
         return b["point"]
     if b.get("attr"):
         el = g.find_element(str(b["element"])) if b.get("element") else ctx_el
-        for a in (el or {}).get("attributes") or []:
+        _el = el if isinstance(el, dict) else {}
+        for a in (_el.get("attributes") if isinstance(_el.get("attributes"), list)
+                  else []):
             if isinstance(a, dict) and name_key(str(a.get("name"))) == name_key(str(b["attr"])):
                 v = a.get("value") or {}
                 return v.get("point") if v.get("kind") == "tag" else None
     return None
 
 
+@_timed("ground_s")
 async def _lookup_points(ground: Any, ids: List[Any]) -> Dict[Any, Dict[str, Any]]:
     """Points by id through `ground.points(ids)` / `ground.point(id)` when the ground has them
     (PremhistRest does; a test fake may not) — so the compact view names tags, never "point #N"."""
@@ -2734,6 +3847,7 @@ def _value_texts(current: Dict[str, Any], g: _Grounding, points: Dict[Any, Dict[
     return out
 
 
+@_timed("ground_s")
 async def _lookup_images(ground: Any, obj: Any) -> Dict[str, str]:
     """name_key(image name) → sha256 for the image names the reply uses (unique names only)."""
     wanted = False
@@ -2755,6 +3869,7 @@ async def _lookup_images(ground: Any, obj: Any) -> Dict[str, str]:
     return {k: v[0] for k, v in seen.items() if len(v) == 1}
 
 
+@_timed("ground_s")
 async def _lookup_elements(ground: Any, obj: Any, g: _Grounding) -> None:
     """Element paths the reply sets (a table's `element`) that the grounding did not list are read
     (`element_by_path`) so the property can be checked against what exists."""
@@ -2779,6 +3894,62 @@ def _walk_dicts(o: Any) -> Iterable[Dict[str, Any]]:
             yield from _walk_dicts(v)
 
 
+MAX_ELEMENT_ATTRS = 24
+ELEMENT_ATTRS_ENV = "ORCH_DISPLAY_MAX_ELEMENT_ATTRS"
+
+
+def max_element_attrs() -> int:
+    return _cap(ELEMENT_ATTRS_ENV, MAX_ELEMENT_ATTRS)
+
+
+def _rank_attrs_for(attrs: List[Dict[str, Any]], request: str) -> Tuple[List[Dict[str, Any]], int]:
+    """(the attributes to show, how many were left out) - most related to the request first.
+
+    Every other block of this prompt is ranked and capped: tags by how many request nouns they
+    match, elements by the same, templates to MAX_TEMPLATES. The attributes of a named element
+    were neither. They went in whatever order the historian returned them, all of them, so on a
+    pump carrying thirty attributes the one the request is about could sit twenty-eighth on a
+    very long line, with the model's attention spent on the twenty-seven before it.
+
+    Scored with calc_scope.attr_strength, which is the same function the calc engine ranks its
+    own attribute rows with - the two engines should not disagree about what a request is about.
+    Stable, so equal attributes keep the plant's order and a run is repeatable."""
+    if not attrs:
+        return [], 0
+    req = str(request or "")
+    if req.strip():
+        try:
+            from . import calc_scope as _cs_rank
+            scored = sorted(enumerate(attrs),
+                            key=lambda iv: (-_cs_rank.attr_strength(str(iv[1].get("name") or ""), req),
+                                            iv[0]))
+            attrs = [a for _i, a in scored]
+        except Exception:                            # noqa: BLE001
+            pass                                     # unranked beats no prompt at all
+    cap = max_element_attrs()
+    return attrs[:cap], max(0, len(attrs) - cap)
+
+
+def _unused_request_notes(g: "_Grounding", already: List[str]) -> List[str]:
+    """A request noun the draft does not cover, and that `_no_match_notes` did not already speak
+    for. One note naming them together, not one per word: three separate lines for "lamp", "run"
+    and "Tripped" read as three faults rather than one sentence the person can act on."""
+    # Only the QUOTED noun of a no-match note counts as already spoken. Taking every word of it
+    # meant the label in "drag a tag onto Lamp to bind it" suppressed the request's own "lamp",
+    # and any request noun that happened to appear in the boilerplate - "tag", "it" - would have
+    # been silenced too.
+    spoken = {m for n in already for m in _re.findall(r"'([^']+)'", str(n))}
+    left = [n for n in (g.unmatched or []) if name_key(n) not in {name_key(w) for w in spoken}]
+    if not left:
+        return []
+    shown = left[:6]
+    more = "" if len(left) <= 6 else f", and {len(left) - 6} more"
+    return [_cs_note("request.unused",
+                     "this display does not cover " + ", ".join(f"'{w}'" for w in shown) + more
+                     + " from your request - nothing in this historian matched "
+                     + ("them" if len(shown) > 1 else "it"))]
+
+
 def _no_match_notes(g: _Grounding, doc: Dict[str, Any], placeholders: List[Dict[str, Any]]) -> List[str]:
     """D5.1: a request noun that no search found and that the draft tried to bind (a word of a
     placeholder's name) → "nothing in this historian matches '<noun>' — drag a tag onto <label>
@@ -2797,7 +3968,9 @@ def _no_match_notes(g: _Grounding, doc: Dict[str, Any], placeholders: List[Dict[
                 continue
             s = by_id.get(str(p.get("symbol")), {})
             label = _clean_text(s.get("label") or "", 200) or (_sym_name(s, names) if s else "the symbol")
-            out.append(f"nothing in this historian matches '{noun}' — drag a tag onto {label} to bind it")
+            out.append(_cs_note("binding.no_match",
+                                f"nothing in this historian matches '{noun}' — drag a tag onto "
+                                f"{label} to bind it"))
     return out
 
 
@@ -2817,6 +3990,59 @@ def _resolve_context(draft_ctx: Any, g: _Grounding, notes: List[str]
                      "are bound to it directly")
         return None, None, e
     return {"template": tn, "default": e["path"]}, e, None
+
+
+def _symbol_element(sym: Dict[str, Any], g: _Grounding,
+                    ctx_el: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The element a symbol stands for: an explicit `{element: path}` binding, else the display's
+    context element — the same rule `apply_props` binds by (§1743)."""
+    for b in sym.get("bind") or []:
+        if isinstance(b, dict) and isinstance(b.get("element"), str) and b["element"].strip():
+            e = g.find_element(str(b["element"]))
+            if e is not None:
+                return e
+    return ctx_el
+
+
+def _note_unmodelled_pipes(symbols: List[Any], g: _Grounding,
+                           ctx_el: Optional[Dict[str, Any]], notes: List[str]) -> None:
+    """Note a drafted pipe between two assets the plant does not record as joined.
+
+    A NOTE, never a refusal: a request may legitimately draw a line the asset model does not hold
+    (a future tie-in, a logical grouping), and the drawing is what was asked for.
+
+    It speaks only when BOTH ends already appear in the topology. An element with no connections
+    modelled at all says nothing by their absence, and reading that silence as "these are not
+    connected" is exactly the false-absence mistake R239 was written about - the engine would
+    start doubting correct pipes on every plant that models topology for part of its assets."""
+    graph = getattr(g, "links", None)
+    if not graph:
+        return
+    by_id = {str(s.get("id")): s for s in _walk(symbols) if isinstance(s, dict) and s.get("id") is not None}
+    said: set = set()
+    for s in _walk(symbols):
+        if not isinstance(s, dict) or not display_pipes.is_pipe(s):
+            continue
+        a_id, b_id = display_pipes.ends_of(s)
+        a, b = by_id.get(a_id or ""), by_id.get(b_id or "")
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            continue                                   # a tee or an open end connects nothing
+        ea, eb = _symbol_element(a, g, ctx_el), _symbol_element(b, g, ctx_el)
+        if not isinstance(ea, dict) or not isinstance(eb, dict):
+            continue
+        ia, ib = ea.get("id"), eb.get("id")
+        if not isinstance(ia, int) or not isinstance(ib, int) or ia == ib:
+            continue
+        if graph.linked(ia, ib) is not None:
+            continue
+        if not graph.touching(ia) or not graph.touching(ib):
+            continue
+        key = (min(ia, ib), max(ia, ib))
+        if key in said:
+            continue
+        said.add(key)
+        notes.append(f"the plant does not record a connection between {ea.get('path')} and "
+                     f"{eb.get('path')} — the pipe was drawn as asked")
 
 
 def _build_first(obj: Dict[str, Any], current: Optional[Dict[str, Any]], g: _Grounding,
@@ -2903,10 +4129,13 @@ def _build_first(obj: Dict[str, Any], current: Optional[Dict[str, Any]], g: _Gro
     placeholders = [{"symbol": sym["id"], "name": n} for sym, ms in missing_of for n in ms]
     if pipe_drafts or display_pipes.parse_connects(request):
         nxt = _first_draft_pipes(request, pipe_drafts, drafted, symbols, nxt, res, W, canvas_h, grid, notes)
+        _note_unmodelled_pipes(symbols, g, ctx_el, notes)
 
     doc: Dict[str, Any] = copy.deepcopy(current) if isinstance(current, dict) else {}
     doc.update({"format": 1, "kind": "premhist-display", "name": title})
     doc.setdefault("id", 0)
+    # Derived from what was drawn, never asked of the model - see `_describe_doc`. A display
+    # being EDITED keeps whatever description it already has: that text may be the person's own.
     doc.setdefault("description", None)
     doc.setdefault("role", "display")
     doc.setdefault("version", 0)
@@ -2927,6 +4156,13 @@ def _build_first(obj: Dict[str, Any], current: Optional[Dict[str, Any]], g: _Gro
     doc["time"] = tm
     doc["symbols"] = symbols
     doc["next_symbol_id"] = nxt
+    # Built here, after the symbols, the window and the context are final, so it describes the
+    # drawing that actually shipped rather than the one the model proposed. Only when there is
+    # none: an edit keeps whatever the display already said, which may be the person's own words.
+    if not str(doc.get("description") or "").strip():
+        made = _describe_doc(doc)
+        if made:
+            doc["description"] = made
     by_id = {str(s.get("id")): _sym_name(s) for s in _walk(symbols) if isinstance(s, dict)}
     notes[:] = [_scrub_ids(n, by_id) for n in notes]   # never a bare symbol id in a note (§6.4 item 7)
     return {"display": doc, "placeholders": placeholders, "refused_ops": []}
@@ -3951,7 +5187,7 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
                 # Said only when the user asked for a range; a min / max the model added to a
                 # trend or value on its own is dropped silently (live battery E37 / E40).
                 if _RANGE_ASK_RE.search(request or ""):
-                    bad.append(f"only a vessel or analog indicator symbol has a {k}" if t == "equipment"
+                    bad.append(f"ignored '{k}' - only a vessel or analog indicator symbol has it" if t == "equipment"
                                else f"only a gauge or bar has a {k}")
                 continue
             txt = _num_text(v)
@@ -3962,7 +5198,7 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
             done.append(f"{k} {txt}")
         elif k == "orientation":
             if t != "bar" or v not in ("vertical", "horizontal"):
-                bad.append("orientation is a bar's, vertical or horizontal")
+                bad.append("ignored 'orientation' - only a bar has it, and it is vertical or horizontal")
                 continue
             sym[k] = v
             done.append(f"{v}")
@@ -3970,13 +5206,13 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
             m = _DURATION_RE.match(str(v).strip()) if isinstance(v, str) else None
             secs = int(m.group(1)) * _DUR_S[m.group(2)] if m else 0
             if t != "trend" or not (10 <= secs <= 400 * 86400):
-                bad.append("window is a trend's, like \"1h\" or \"8h\" (10 s - 400 d)")
+                bad.append("ignored 'window' - only a trend has it, like \"1h\" or \"8h\" (10 s - 400 d)")
                 continue
             sym[k] = str(v).strip()
             done.append(f"window {v}")
         elif k == "y_axis":
             if t != "trend":
-                bad.append("only a trend has a y axis")
+                bad.append("ignored 'y_axis' - only a trend has one")
             elif v in ("auto", "per_tag"):
                 sym[k] = v
                 done.append(f"y axis {v}")
@@ -3988,7 +5224,7 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
                 bad.append("y_axis is \"auto\", \"per_tag\" or {min, max}")
         elif k == "colors":
             if t != "trend" or not isinstance(v, list):
-                bad.append("colors is a trend's list of color names")
+                bad.append("ignored 'colors' - only a trend has it, as a list of color names")
                 continue
             cs = [color_value(c, request) for c in v]
             if any(c is None for c, _ in cs):
@@ -3998,20 +5234,21 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
             done.append("trend colors")
         elif k == "show":
             if t != "trend" or not isinstance(v, dict) or not all(isinstance(v.get(x, True), bool) for x in ("legend", "cursor")):
-                bad.append("show is a trend's {legend, cursor} (true / false)")
+                bad.append("ignored 'show' - only a trend has it, as {legend, cursor} (true / false)")
                 continue
             sym[k] = {"legend": bool(v.get("legend", True)), "cursor": bool(v.get("cursor", True))}
             done.append("trend legend / cursor")
         elif k == "rows":
             if t != "table" or v not in ("bindings", "attributes"):
-                bad.append("rows is a table's, bindings or attributes")
+                bad.append("ignored 'rows' - only a table has it, and it is bindings or attributes")
                 continue
             sym[k] = v
             done.append(f"rows {v}")
         elif k == "element":
             e = g.find_element(str(v)) if (g is not None and isinstance(v, str)) else None
             if t != "table" or e is None:
-                bad.append(f"element is a table's, a listed element path ('{v}' was not found)")
+                bad.append(f"ignored 'element' - only a table has it, and it is a listed element path "
+                           f"('{v}' was not found)")
                 continue
             sym[k] = e["path"]
             done.append(f"element {e['path']}")
@@ -4023,20 +5260,20 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
             done.append("text")
         elif k == "shape":
             if t != "shape" or v not in ("rect", "ellipse", "line", "polyline"):
-                bad.append("shape is rect, ellipse, line or polyline")
+                bad.append("ignored 'shape' - it is rect, ellipse, line or polyline")
                 continue
             sym[k] = v
             done.append(f"shape {v}")
         elif k == "flow":
             if t != "shape" or not isinstance(v, bool):
-                bad.append("flow is a shape's, true or false")
+                bad.append("ignored 'flow' - only a shape has it, and it is true or false")
                 continue
             sym[k] = v
             done.append("flow" if v else "no flow")
         elif k == "image":
             sha = str(v).strip().lower() if isinstance(v, str) else ""
             if t != "image":
-                bad.append("only an image symbol has an image")
+                bad.append("ignored 'image' - only an image symbol has one")
                 continue
             if not re.match(r"^[0-9a-f]{64}$", sha):
                 sha = (images or {}).get(name_key(str(v).strip()), "")
@@ -4049,7 +5286,7 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
             nv = {"display": v} if isinstance(v, str) else v
             if not isinstance(nv, dict) or not isinstance(nv.get("display"), str) \
                     or not 1 <= len(nv["display"].strip()) <= 200:
-                bad.append("nav names a display by name")
+                bad.append("ignored 'nav' - it names a display by name")
                 continue
             out: Dict[str, Any] = {"display": nv["display"].strip()}
             if isinstance(nv.get("context"), str) and nv["context"].strip():
@@ -4071,7 +5308,12 @@ def apply_props(sym: Dict[str, Any], props: Dict[str, Any], *, request: str, W: 
         elif ignored is not None:
             ignored.append(str(k))
         else:
-            bad.append(f"ignored '{k}' — Describe cannot set that on a {t or 'symbol'}")
+            # The key is quoted back as the model wrote it, and the model writes "stroke," with
+            # the comma it meant as punctuation. Shown verbatim that reads as a typo of ours, on
+            # the operator's screen, in a sentence about their display. Trimmed for the quote
+            # only; nothing upstream matches on the trimmed form.
+            _kq = str(k).strip().strip(",;:.'\"") or str(k)
+            bad.append(f"ignored '{_kq}' — Describe cannot set that on a {t or 'symbol'}")
     sym["style"] = style
     return done, bad
 
@@ -4175,11 +5417,13 @@ def _float_binding(b: Any, points: Dict[Any, Dict[str, Any]], ctx_el: Optional[D
             el = g.find_element(str(b["element"]))
         elif ctx_el is not None:
             el = ctx_el
-        for a in (el or {}).get("attributes") or []:
+        _el = el if isinstance(el, dict) else {}
+        for a in (_el.get("attributes") if isinstance(_el.get("attributes"), list)
+                  else []):
             if isinstance(a, dict) and name_key(str(a.get("name"))) == name_key(str(b["attr"])):
-                v = a.get("value") or {}
+                v = a.get("value") if isinstance(a.get("value"), dict) else {}
                 if v.get("kind") == "tag":
-                    tag = v.get("tag") or {}
+                    tag = v.get("tag") if isinstance(v.get("tag"), dict) else {}
                     pt = tag.get("point_type") or (points.get(v.get("point")) or {}).get("point_type")
                     return str(pt or "").startswith("float")
     return False

@@ -1,54 +1,1298 @@
 PremHist QA - patched files
-Generated 2026-11-11 (bundle r16).
+Generated 2026-11-17 (bundle r67).
 
 Apply:  powershell -ExecutionPolicy Bypass -File .\apply-patch.ps1 -Yes
-        ... -AlsoPackage "<the unzipped PremHist-QA-... folder>"   so Setup.cmd keeps them
-Verify: python-describe\python.exe tools\verify-fixes.py       (100 checks)
-Report: tools\describe-report.cmd         what the Describe logs say
-Check:  tools\diagnose-describe.ps1       calls POST /api/describe/selftest
-Glyphs: tools\glyphs.cmd --audit | --find | --summary | --check DIR
-Ctrl+C: tools\ctrlc-broadcast-test.ps1    settles the stop-order question
-CI:     tools\ci-glyph-catalog.cmd   (or .sh / the drop-in .yml)
+        Run it from the folder you unzipped, by its full path. The plan must say 47 files.
+Verify: python-describe\python.exe tools\verify-fixes.py      (347 checks: did it land?)
+Test:   python-describe\python.exe tools\run-tests.py       (1549 assertions: does it work?)
+Diff:   python-describe\python.exe tools\diff-test.py        (did anything ELSE change?)
 
-New in r16: stop-, switch-describe-model- and uninstall-premhist-qa.ps1 are
-patched for the first time: a part that will not stop keeps its record, a
-model switch onto a broken engine is not reported as success, and a locked
-file no longer ends an uninstall halfway with no explanation.
+r67 makes "which branch of that guard fired?" a question the tools answer, after two hand-written
+attempts at it got their own arithmetic wrong.
+
+    python-describe\python.exe tools\describe-report.py --rule evidence.no_history
+    .\tools\describe-report.ps1 --rule ?          lists the guards that fired at all
+
+THE LOG THREW AWAY THE ONE THING WORTH KNOWING
+A rule id lives on the note OBJECT. A log line holds plain strings. So `rules` and `notes` reach
+disk as two lists with the mapping between them gone - and `evidence.no_history`, which has two
+branches that mean opposite things, recorded forty-four times only that it had fired.
+
+The only way left to ask was to grep the file for a sentence fragment, and both attempts at that
+failed: the first split on `"ts":"` when the log writes `"ts": "` with a space, so every line
+raised; and the arithmetic behind it (44 - 42 = 2) was wrong too - seven lines matched, not two.
+A question that needs a hand-written JSON scraper will be answered wrongly.
+
+`calc_scope.rule_notes` now pairs each id with its own sentence, both logs record it, and
+`--rule` reads it. On logs written BEFORE this, the view still answers: where a request fired
+one guard and nothing else, its one tagged note came from that guard, so the text is
+attributable rather than guessed - reported apart and labelled as such. Where a request fired
+several guards the attribution really is gone, and it is counted as unknown rather than split by
+eye. That distinction is the whole point of the feature.
+
+THE SAME MISTAKE, THREE BUNDLES RUNNING
+    r62  suggest_s       added to the engines, dropped by the report's hardcoded phase list
+    r66  frame_writers   added to the engine, dropped by the log's fixed key list
+    r67  rule_notes      added to calc_scope, dropped by the log's fixed key list
+
+Every time, assertions were written for the tool that READS the field, using rows made by hand,
+and they passed while the real pipeline was broken. Every time, the mutation harness noticed and
+the suite did not.
+
+So the pipe is now checked directly. The suite parses describe-report.py, collects every field
+it reads off a log row or an evidence block, and asserts some log can actually emit each one.
+Read out with the parser, never from a list kept by hand - a list kept by hand is the thing that
+failed three times.
+
+AND THAT CHECK WAS WRONG THE FIRST TIME, IN THE INSTRUCTIVE WAY
+It reported `missing` as a field no log writes. The report reads `r.get("unmatched") or
+r.get("missing")` - a fallback for an older log shape, where either will do - and the display log
+emits `unmatched`. The code was correct and the instrument was crude, which is r50's delimiter
+counter all over again: a scan that calls correct work defective is worse than no scan, because
+the obvious response is to go and "fix" the code. It now understands an `or` chain as one
+requirement.
+
+One limit, stated rather than discovered later: the row check uses the UNION of both logs, so a
+field both engines should carry could be dropped by one of them and still pass. `rule_notes` is
+asserted per engine for that reason.
+
+21 mutations, 0 survived.
+
+r66 is about the loudest number in the field run: evidence.no_history, on 53% of calc requests.
+
+THE REPORT WAS MAKING AN ALARMING CLAIM THE ENGINE REFUSES TO MAKE
+calc_evidence takes two branches on purpose, and they mean opposite things:
+
+    no calc on this plant writes frames        the plant's shape. Nothing is wrong.
+    N calcs write frames and there are none    the historian has stopped. Something is.
+
+That distinction is R239's false-absence trap, and the engine is careful about it - its own
+comment says the alarming sentence "read that way to me, and I repeated it to the person as a
+fault". The report then rendered BOTH as:
+
+    frames     this historian recorded none in the window
+
+which is the alarming one. So the trap was reintroduced one layer up, in the tool written to
+summarise the engine that avoids it.
+
+BECAUSE THE DISTINCTION WAS PROSE, NOT DATA
+The engine recorded only `plant_any`. Which branch it took survived solely in the wording of a
+note, and no tool downstream could read it. `hist["frame_writers"]` now records it - None, 0 and
+N being three different answers - and the report says which:
+
+    frames     no calc on this plant writes frames ... the plant's shape, not a historian that stopped
+    frames     3 calc(s) write frames and the historian has recorded NONE in the window - worth looking at
+
+A FIXED KEY LIST ATE IT, FOR THE SECOND TIME IN TWO BUNDLES
+The first version of this passed its tests and could never have worked. The report-side
+assertions fed hand-written evidence dicts, which is testing the consumer and not the pipe: the
+log's `evidence_summary` builds its output from a FIXED list of keys, so `frame_writers` was
+dropped before it ever reached a log line. Exactly how the report lost `suggest_s` one bundle
+earlier. Every hop in this pipeline has to be told about a new field, and nothing fails while
+one is missing.
+
+The mutation harness is what caught it - `evidence/writer-count-not-recorded` SURVIVED, with
+the report's own new assertions passing. The replacements run engine -> log -> report end to
+end, and `log/flattener-drops-a-new-field` now guards the hop itself.
+
+19 mutations, 0 survived.
+
+WHAT THIS MEANS FOR THE FIELD RUN
+Nothing is known yet about which branch fired 44 times on this plant - the logs predate the
+field, and the note text is the only record. It can be read straight out of them:
+
+    Get-Content logs\calc_describe_log.jsonl -Encoding UTF8 | Select-String "plant's shape" |
+        Measure-Object | Select-Object Count
+
+A high count is the benign answer and the evidence check is working as designed. A low one, with
+"recorded no frames at all" making up the rest, means the historian is not recording what the
+calcs write, and that is worth more attention than any timing in this package.
+
+r65 finishes the encoding job r64 started, and finds three more places with the same defect.
+
+THE FILE WAS NEVER WRONG; NOTHING TOLD THE READER WHAT IT WAS
+r64 fixed the console. The next run showed the same text two ways in one transcript:
+
+    Get-Content logs\describe-report.txt    could not build that <cp1252 mojibake> here is ...
+    .\tools\describe-report.ps1             could not build that - here is ...
+
+Same file, same bytes. The report writes UTF-8; `Get-Content` in Windows PowerShell 5.1 decodes
+a file with no byte order mark as the ANSI codepage. Two different manglings have now been seen
+and they identify their readers exactly:
+
+    e2 80 94  decoded as cp437   ->  the console, fixed in r64
+    e2 80 94  decoded as cp1252  ->  Get-Content, fixed here
+
+The transcript is now written as utf-8-sig. Three bytes at the front, and the obvious command
+reads it correctly.
+
+AND THE SAME READ IS MADE IN THREE OTHER PLACES
+Grepping every Get-Content in the package rather than fixing the one that was reported:
+
+    tools\diagnose-describe.ps1      tails BOTH Describe logs and prints the engine's headline
+    tools\why-describe-wont-start.ps1  tails the service logs
+    qa-common.ps1                    tails a log for any tool that asks
+
+All three read files Python wrote and none named an encoding, so a tester tailing the logs to
+find out what the engine said got the engine's own words corrupted. The .jsonl logs do NOT get a
+BOM - they are machine-read and a BOM belongs in a transcript, not in a data file - so the
+readers name the encoding instead.
+
+A RULE, NOT A ROUND OF FIXES
+`part_psnet` gained one: a `Get-Content` of something plainly a log must name its encoding.
+Narrow on purpose - a pid file or a config this package wrote itself is not in scope, and
+widening it would make it a style rule rather than a defect rule. Twelve assertions, one per
+.ps1, and reverting any one of the six fixes above fails it by name.
+
+This is the fourth instance of one family: a tool on this machine working correctly and being
+read wrongly. r45 (fire-guards printed nothing), r57 (the report could not be read), r62 (the
+report printed one blank line), and now the bytes themselves. Every one cost a round.
+
+r64 is the first bundle written from field data, and it is mostly about how that data was
+reported rather than what it said.
+
+THE REPORT COMPARED A WINDOW AGAINST A SUBSET OF ITSELF, SILENTLY
+The first real run printed this:
+
+    seconds    median 48.0   p95 143.1   max 162.4   OVER the 150s budget: 2
+    spent      model 68.75  other 0.35  ground 0.02  validate 0.0  evidence 0.0
+
+A median total of 48.0 s, and a median model phase of 68.75 s inside it. The report was not
+wrong; it was quietly comparing two different populations. `seconds` is every request in the
+window. `spent` is only the requests that carried a breakdown - and the window reached back
+before the breakdown existed. Nothing on the page said so, so the honest reading of that page
+is that the tool contradicts itself.
+
+The breakdown now names its own sample, and says when it is not comparable:
+
+    spent      model 71.0  ground 3.1 ...  (medians over 2 of 20 request(s), seconds)
+               the other 18 predate the breakdown, so this is NOT comparable to the median above
+
+AND SILENCE MEANT TWO DIFFERENT THINGS
+The displays half of that run printed no `spent` line at all, which reads as "this engine has no
+phases". It meant "nothing in this window recorded any" - the display engine only started
+measuring in r60 and every display row in the window predated it. It now says which.
+
+THE CONSOLE WAS MANGLING THE ENGINE'S OWN WORDS
+Refusals came back as "could not build that <three mis-decoded characters> here is what I
+understood". The report writes UTF-8 and the file was always correct; PowerShell decodes a child
+process's output with the console code page, which is not UTF-8 on this machine.
+describe-report.ps1 now sets [Console]::OutputEncoding for the call and restores it after.
+
+Writing that fix tripped the suite's ASCII-only rule for .ps1 files, because the comment
+explaining it quoted the mangled characters - in a file about mis-decoding, in a package whose
+PowerShell is parsed by 5.1. The guard caught its own author, which is the guard working.
+
+WHAT THE DATA ITSELF SAYS - AND WHAT IT CANNOT
+Treat every phase figure in that run as void except `model_s`: the rows were written by r54-r59
+code, before the six untimed plant reads were wired in r61. `ground 0.02` is not "grounding is
+free", it is the old defect visible in the field - r54 counted only `build_index`, which is
+cached, so a real plant read showed as twenty milliseconds. The numbers that DO stand:
+
+    displays are the slower engine, confirmed      median 88.2 s vs 48.0 s for calcs
+    and they blow the budget far more often        9 of 44 over 150 s, against 2 of 83
+    the dominant failure is the model, not us      20 of 127 requests: "the local model did not answer"
+    the repair loop runs in the field              21 calc requests repaired once
+    evidence.no_history on 53% of calc requests    with "frames: this historian recorded none"
+    scope.redrafted fired 8 times                  an accepted scope whose re-draft differs
+
+The last two are worth more than any timing. `evidence.no_history` on 44 of 83 requests, beside
+"this historian recorded none in the window", says the evidence check has never once validated a
+draft against real history - it has been reporting that it could not check, and that report was
+counted as a check having run. And `scope.redrafted` is the review-one-approve-another family
+this package exists to find, fired eight times on a real plant.
+
+NOTHING HERE MEASURES THE CURRENT ENGINES
+The phases are complete as of r61 and no request has been drafted since. A fresh run - even nine
+requests through fire-guards - is what finally answers where a 150 s request goes.
+
+r63 makes the report readable on the machine it is for.
+
+THE THIRD TIME THIS HAS HAPPENED
+    r45   fire-guards ran for 33 minutes and printed nothing
+    r57   the report was working and could not be read
+    r62   the first real run of the report printed one blank line
+
+Output from a CHILD PROCESS does not reach the scrollback on this machine. Output from the
+session's own commands does. `python-describe\python.exe tools\describe-report.py` is a child
+process, and so is `tools\describe-report.cmd`, and so is any .ps1 started with
+`powershell -File`. Every fix so far has been "write it to a file as well", which works and
+which nobody remembers to go and read.
+
+tools\describe-report.ps1 runs the report IN the session, captures the interpreter's output
+(stderr included, so a traceback is not as silent as the success was) and re-emits it with
+Write-Host, which does reach the screen. Run it without -File:
+
+    .\tools\describe-report.ps1
+    .\tools\describe-report.ps1 --engine displays --full
+
+It declares NO parameters on purpose: PowerShell binds anything starting with a dash to the
+script before the interpreter ever sees it, so a param block would turn `--engine displays` into
+a binding error about a parameter named "-engine". Everything lands in $args and is forwarded.
+
+WHAT IS NOT VERIFIED HERE
+Nothing in this environment can parse PowerShell - there is no pwsh on it and no parser
+available through the registries it can reach. So this file has had its delimiters counted and
+its text read, and it has NOT been parsed by anything. `part_psnet` parses every .ps1 on the
+Windows machine and already picks this one up (it enumerates tools\ rather than naming files),
+so running tools\run-tests.py there is what actually checks it. Said plainly because the whole
+reason this file exists is a defect that no Python assertion could see.
+
+r62 is what running the report found: the phase breakdown was being collected and printed
+nowhere.
+
+THE TOOL THAT READS THE NUMBERS WAS NOT SHOWING THEM
+`spent_median` has been computed since r54 and reached `--json` only. The default text report -
+the one the instructions above tell you to run - printed the totals and said nothing about where
+the seconds went. So r54, r60 and r61 put phase timings on every answer and in both logs, and
+the one tool that reads them collected the number, stored it, and declined to show it. Found the
+first time the report was run end to end against a log containing the new fields.
+
+This is the same shape as r57 (the report was working and could not be read) in the same tool,
+and it is the strongest argument yet for running a thing rather than reasoning about it: eleven
+assertions covered that number, and not one of them asked whether a person would ever see it.
+
+AND THE PHASE LIST WAS WRITTEN IN THE REPORT
+`_spent_median` held a tuple of phase names. `suggest_s` was added to the engines in r61, so the
+report read the file, skipped the phase it had never heard of, and printed a breakdown that
+looked complete. The names now come from the rows themselves - the engines decide what phases
+they have, and the only list that cannot go stale is the one in the file. A phase added after
+this version ships is reported by name without a code change, which is asserted.
+
+WHAT IT PRINTS NOW, biggest phase first, because the question is what to make faster:
+
+    calcs
+      seconds    median 95.6   p95 162.3   max 162.3   OVER the 150s budget: 1
+      spent      model 88.5  ground 3.2  validate 1.2  evidence 0.5  other 0.5   (medians, seconds)
+                 slowest single model call 88.5
+
+    displays
+      spent      model 87.2  ground 5.2  evidence 0.8  other 0.6  suggest 0.0   (medians, seconds)
+                 slowest single model call 87.2
+
+Those figures are from an INVENTED log, written to exercise the path. They are not from this
+plant and they are not evidence of anything. The report has still never been run against a real
+one, which remains the most useful thing anyone could do with this package:
+
+    python-describe\python.exe tools\describe-report.py
+
+TWO MUTATIONS FOR IT
+`report/breakdown-not-printed` and `report/phase-list-hardcoded`, so neither can come back
+quietly. Running the first one also found an assertion that RAISED instead of failing - a
+`.index()` on a line that was no longer there - which took the rest of its part down with it
+rather than reporting one clean failure. Fixed; a mutation that makes a part crash hides the
+result it was run for.
+
+r61 audits the breakdown r60 shipped, finds eight things it was not counting, and adds the tool
+that would have found them.
+
+HOW THE AUDIT WAS DONE, AND WHY IT IS NOT "READ THE CODE AGAIN"
+Reading the code is how the last three answers about what to make faster were produced, and all
+three were wrong. So instead: every `await` in both drafting bodies, listed by line, against the
+line numbers of the timed regions. Anything in the first list and not inside the second is work
+no phase claims. That listing is mechanical, it took one script, and it found this:
+
+    calc     _ground inside _attempt            the per-scope plant read, once per attempt
+    calc     ground.calc                        reading an existing calc
+    calc     _scope_exists                      a plant read
+    display  _lookup_points                     a plant read, TWO callers
+    display  _lookup_images                     a plant read
+    display  _lookup_elements                   a plant read
+    display  _suggest_semantic                  an EMBEDDING call, on the refusal path
+    both     every answer that did not draft    no breakdown at all
+
+THE ONE THAT MATTERS MOST IS r60's OWN
+`ground_s` on the calc engine counted `build_index` and NOT `_ground`. `_ground` is the per-scope
+plant read and runs once per attempt - up to three times when a scope is retried. Those seconds
+were landing in `other_s`, where they read as overhead rather than as the plant being slow. The
+first breakdown collected from a real run would have pointed at the wrong phase, and it would
+have looked authoritative doing it. Shipped in r54, found in r61, never measured in between.
+
+AN EMBEDDING CALL NOBODY KNEW WAS THERE
+`_suggest_semantic` reaches `llm_runtime.call_ollama_embeddings` - a network call - on the way
+to telling the tester a request could not be drawn. It was untimed, on an answer that carried no
+breakdown at all. Two blind spots stacked: a slow refusal could not be explained even in
+principle. It gets `suggest_s`, its own name, rather than folding into `model_s`: hidden inside
+the number everyone already reads, it would have stayed unknown.
+
+THE FAILURES WERE THE ANSWERS WITH NO NUMBERS
+`spent` was attached only where `authoring` already existed, and `_fail` builds answers that have
+none. So refusals, `llm_unavailable` after the model spent the whole budget, a crash at 150 s,
+and the band-threshold case that times out at ~162 s every single run all reported nothing. The
+expensive answers were the bare ones. Every answer now carries the breakdown and `elapsed_s`.
+
+TIMED ON THE HELPER, NOT AT THE CALL SITE
+`_lookup_points` has two callers and the first version of this round wired one of them. A phase
+that has to be re-wired whenever a caller is added is a phase that goes quietly missing, which is
+how six plant reads came to be `other_s` in the first place. The four display helpers carry a
+`@_timed(phase)` decorator instead, and `verify-fixes` checks each one still has it.
+
+tools\mutate.py - BREAKING THE CODE ON PURPOSE, AS A TOOL
+Twice this package has shipped an assertion that could not fail: r55's `_ELIDED_RE` matched
+nothing, and r59's sweep ran 741 permutations against a fixture refused at an early gate. Both
+were green. The only way to know an assertion can fail is to make it fail, and that has been
+done by hand after each round - which is a step that gets skipped on the round where it matters.
+
+So it is a tool. Eleven mutations, each a single surgical edit that SHOULD break something, with
+the assertions it is expected to break named beside it. A mutation nothing notices is reported as
+SURVIVED and the tool exits non-zero: the code is fine, but the SUITE has a hole exactly there.
+It hashes every file before it starts, restores in a `finally`, and checks the hashes again at
+the end.
+
+    python tools\mutate.py              every mutation (about four minutes)
+    python tools\mutate.py --list       name them without running anything
+    python tools\mutate.py -k timing    only the ones whose name matches
+
+WHAT IT FOUND ON ITS FIRST RUN - FOUR HOLES IN WORK FINISHED AN HOUR EARLIER
+    timing/helper-decorator-removed     SURVIVED
+    timing/calc-scope-ground-unwired    SURVIVED
+    timing/no-breakdown-on-failures     SURVIVED
+    timing/sink-raises                  SURVIVED
+
+Four of the eight things r61 had just wired were untested, and the suite was green over all of
+them. That is the entire argument for the tool, made by the tool, on the work of the person who
+wrote it. It now reports 11 killed, 0 survived.
+
+AND THREE DEFECTS IN THE TOOL ITSELF, FOUND BY RUNNING IT
+  - `kills` was a conjunction with no way to say "any of these words", so a mutation that killed
+    exactly the right assertion was reported as "wrong target". `|` now separates alternatives.
+  - `timing/sink-raises` did not make the sink raise: the outer `except` swallowed the mutation,
+    so it "survived" for a reason that had nothing to do with the suite.
+  - Two copies of the tool can interleave - one restores a file the other has just mutated, and
+    the verdicts are quietly wrong about a tree neither intended. That happened here and cost a
+    whole run. It now takes a lock, in the temp directory and not under tools\, because a lock
+    held for the whole run trips the suite's own stray-file check on every mutation.
+
+A mutation that is cruder than its description is also a defect: the first failure mutations
+returned early and dropped `note_rules` and the log line as well, so the collateral buried the
+result each one was run for.
+
+STILL NOT MEASURED
+Nothing here is a field number. `tools\describe-report.py` reads `spent_median` out of both logs
+and has not been run on this machine since r57. Now that the phases are complete and failures
+carry numbers too, that one run is worth more than another round of this.
+
+r60 gives the display engine the timing breakdown the calc engine got in r54, and leaves one
+recorder in the package instead of two.
+
+THE SLOWER ENGINE WAS THE ONE WITH NO NUMBERS
+r54 put `spent` on a calc answer - ground / model / validate / evidence / other, plus the
+slowest single call - because a 33-minute guard run had nothing on it but `elapsed_s` and
+`model_calls`, and three guesses at what to make faster, all read out of the code rather than
+measured, were all wrong. The display engine is the SLOWER of the two in the field and got
+none of it. "Why did that display take 150 s" was still a question answerable only by reading.
+It now reports the same way, on the answer and in `display_describe_log.jsonl`.
+
+THREE PHASES, NOT FOUR
+The display engine never calls PremHist's `POST /api/v1/calcs/validate` - it has no validate
+phase - so `validate_s` is LEFT OFF the display answer rather than reported as 0.0. A zero
+there would read as "the check ran and was instant", which is a different and false claim.
+`as_dict(total, include=(...))` is how the shared recorder says which phases a caller has:
+
+    calcs     ground_s  model_s  validate_s  evidence_s  other_s  slowest_call_s
+    displays  ground_s  model_s              evidence_s  other_s  slowest_call_s
+
+ONE RECORDER, NOT TWO
+`Spend`, the context variable and the `spent` sink moved out of calc_authoring into calc_scope,
+which is where this package keeps a thing both engines use. calc_authoring now aliases them
+(`_Spend = _cs.Spend`), so the old names still work and there is still only one definition to
+change. An assertion holds the two engines to the same objects, because a second copy of a
+recorder drifts and nothing notices.
+
+RECORDED IN `finally`, NOT ON THE LINE AFTER
+A phase that FAILED still spent the seconds, and a failure is the case someone times - a
+grounding read that times out, a model backend that hangs until the call timeout. The `finally`
+runs before the except clause's `return` completes, so each path records exactly once.
+
+One deliberate inconsistency, since it looks like a bug otherwise: the engine's own local
+`slowest_call_s` still counts SUCCESSFUL calls only, because it feeds `_repair_room`, which is
+asking how long a call that ANSWERS takes. The recorder's `slowest_call_s` counts a failed call
+too. Same name, two questions.
+
+HOW IT IS TESTED, GIVEN THE LAST TWO ATTEMPTS AT THIS
+The first attempt at the calc instrumentation threaded a parameter through, was out of scope in
+two functions, and both NameErrors were swallowed - one emptied the grounding preview's plant
+index, one reported the model as unavailable. Hence a context variable, and hence an assertion
+that calling the sink with nothing in flight is a no-op rather than an exception.
+
+Every phase in the test fixtures is instant, so `> 0` would pass with a clock wired to the
+wrong call, or to nothing. Three fakes are made slow in exactly one phase each - a slow
+`search_points`, a slow `llm_call`, a slow `displays` - and each asserts the seconds land under
+their OWN name and NOT under `other_s`. Mutation-tested by unwiring each site in turn:
+
+    ground unwired              2 failed   (and nothing else)
+    model unwired               3 failed   (and nothing else)
+    evidence unwired            2 failed   (and nothing else)
+    validate_s not excluded     1 failed   (and nothing else)
+
+Before this, unwiring any site left every number at 0.0 and the whole suite green.
+
+WHAT IS STILL NOT MEASURED
+Nothing in this bundle is a field number. `tools\describe-report.py` reads `spent_median` out
+of both logs now - the displays section gets one, without a phantom `validate_s` - but the
+report has not been run on this machine since r57, so what a display request actually spends
+its 150 s on is still unknown. That one run is what decides whether the prompt-size work is
+worth doing at all.
+
+r59 raises the sweep's guard coverage from three to seven, and the first run of it found a
+crash.
+
+I WAS WRONG ABOUT THE PLANT
+r58 concluded that the sixteen unreached guards needed a richer fixture plant - a tag carrying
+a state set, an attribute with a better-named sibling, assets sharing a name. For four of them
+that is false, and the fixture already had what was needed. The blocker was the shape of the
+reply I was writing:
+
+    a colour rule keyed on a state is {"when": {"state": "Tripped"}, "then": "red"}
+    and I had written                 {"when": {"equals": "Tripped"}, "then": "red"}
+
+so the draft was refused before the guard could look at it, and I read a refusal as the plant
+being unable to express the condition. The fixture's one point has reported states {Off, Run}
+all along. Checked against the engine's own _RULE_SCHEMA this time instead of guessed.
+
+FOUR GUARDS, FUZZED THROUGH THEIR OWN PATHS
+threshold.unstated, limits.sqc, state.rule and threshold.rule_band now have fixtures that are
+asserted to fire before any fuzzing starts, and 744 calls of hostile plant data run through
+them. Sweep coverage, measured the same way r56 measured it:
+
+    3 of 19   ->   7 of 19
+
+AND THE FIRST RUN FOUND A CRASH
+`_bound_point` reads a bound tag with `(tg or {}).get("name")`. `or {}` replaces a FALSY value
+and not a wrong TYPE, so a historian answering `tag: true` passed a bool straight to .get and
+took the draft down - served, before r47, as an ordinary refusal. It is reachable only through
+the state.rule guard, which is exactly why 6,000 calls of data fuzzing aimed elsewhere had
+never touched it. Same family as the twelve r47 found, at a site nothing could reach then.
+
+WHAT IS STILL UNREACHED
+Twelve. I probed plant.truncated and state.absent for this bundle and neither fired, and I am
+not going to guess again at why: each one needs its trigger read out of the engine rather than
+inferred. Some may well need a richer plant - dataset.ambiguous wants one tag name in two
+datasets, evidence.duplicate wants a calc already on the plant - but r58 asserted that about
+four guards for which it was not true, so the claim is now that it is UNKNOWN per guard.
+
+r58: why the sweep fires three guards of nineteen, after two wrong answers.
+
+r56 measured the coverage. This is the attempt to raise it, and most of what it produced is a
+correction to my own reasoning - recorded because the wrong answers were plausible and the right
+one is not.
+
+    "vary the REQUEST"   Fires the same three. The fake llm_call answers with ONE fixed reply
+                         whatever is asked, so every guard that judges what the MODEL produced
+                         is unreachable however the request is worded. Measured: ten different
+                         requests, three guards.
+
+    "vary the REPLY"     Fires threshold.unstated, and not state.rule, limits.sqc or
+                         convention.unit. Measured, one fixture at a time.
+
+The third answer was "those guards need a richer PLANT". r59 shows that was wrong too, for
+four of them at least: the blocker was the shape of the model's reply. See r59.
+
+WHAT IS HERE
+The mechanism, and the one reply that verifiably works: a guard's own code path fuzzed against
+the same hostile plant data as everything else - 186 calls through threshold.unstated. That is
+the shape of path the r55 crash lived in, reachable only by a proposal and therefore never
+touched by 6,000 calls aimed elsewhere.
+
+Each fixture ASSERTS that it still fires its guard before the fuzzing starts. A fixture that
+quietly stopped firing would leave the calls running and the coverage gone, which is the single
+most repeated finding in this package.
+
+r57: the report was working and could not be read.
+
+A RUN FINALLY WENT WELL, AND ENDED IN A BLANK LINE
+15.3 minutes, down from 33. One 503 instead of four, and r53's rule earned its keep out loud:
+
+    HTTP 503 after 162.3s - the engine used its whole budget, so a retry would too; not retrying
+
+Four repairs ran. r52's fallback worked too: state-absent +scope came back 422 with "PremHist
+still found 1 problem in it after 1 try" instead of the 503 that answer used to become.
+
+Then `python-describe\python.exe tools\describe-report.py` printed nothing at all. It is a
+CHILD PROCESS, and on this machine output from one never reaches the scrollback - the same
+thing that hid fire-guards for a day in r45. The report had not learned it. Everything it
+prints is now also written to <logs>\describe-report.txt, and the last line says so.
+
+WHAT THE RUN SAYS ABOUT THE BUDGET
+Three requests ended "stopped after 1 model call(s)" at 73 s, 89 s and 92 s. Those are the pace
+gate from r52 working exactly as designed: a first call that takes 73 s leaves 72 s, and a round
+shorter than the model has already shown it needs will time out rather than answer. band-
+threshold then spent 162 s on a single call and timed out anyway.
+
+So on this box a model call costs 70-160 s against a 150 s budget, and a second call does not
+fit. The budget is capped at 150 by ph-server's 180 s forward, so it cannot simply be raised.
+That makes the prompt - how much the model has to read before it starts writing - the first
+thing to measure, which is what r55's breakdown is for and why reading it comes before changing
+anything else.
+
+r56 measures how much of the engine the fuzz sweep actually reaches.
+
+THREE GUARDS OF NINETEEN
+The sweep is 6,006 calls, and "the fuzz sweep covers it" has been doing a lot of work in this
+package's reasoning. It does not. It fires three guards:
+
+    evidence.no_history, scope.collision, threshold.rule_band
+
+and never reaches the other sixteen, which are covered only by targeted tests. The cause is
+structural rather than a bug: the sweep fuzzes ONE request against thousands of data mutations,
+so only the guards that one request happens to trigger can fire at all. It is a broad net for
+crashes and a narrow one for behaviour.
+
+That is now printed on every run and asserted with a floor, because a belief about coverage
+that nothing measures is exactly what this package keeps disproving - r55 found the sweep had
+never once proposed a scope, and r25 found it reporting "741 calls, 0 raised" about code it had
+never executed.
+
+r55 is why the fuzz sweep missed a crash, and the timing it could not report.
+
+THE SWEEP NEVER PROPOSED A SCOPE
+r54 said the grounding preview was caching an index built from a different mutation. That was
+wrong, and I should have checked it rather than written it: the sweep sets the TTL to 0 and
+build_index returns uncached at `ttl <= 0`. Reverting the fix and watching the sweep stay green
+is what the claim should have rested on.
+
+The real reason: the fixture the finder settles on carries the scope the planner already wants,
+so `plan_scope` has nothing to propose and all 5,005 calls took the "draft where it is" path.
+The whole scope-proposal family - scope_proposal, choose_scope, and the labelling both go
+through - was fuzzed by nothing at all. `label_of` is reached ONLY by a proposal, which is why a
+mutated template name could never take the draft down there however many thousand times it was
+tried, and why it appeared the moment an unrelated mistake of mine changed the path.
+
+The sweep now drafts each mutation a second time with NO scope. 6,006 calls, and with the fix
+reverted it finds the crash in four shapes.
+
+A SWEEP THAT CANNOT GO QUIET AGAIN
+r25 found this part reporting "741 calls, 0 raised" about code it had never executed. Nothing
+has checked since that the calls still REACH anything: a change that starts refusing everything
+at an early gate would read as a clean sweep. It now counts how many got as far as a model call
+- 2,837 of 6,006 - and fails if that collapses.
+
+WHERE THE SECONDS GO
+The r54 attempt at this was backed out after it broke two things. The recorder is now reached
+through a context variable rather than passed down, and the sink cannot raise - the two
+mistakes last time were both NameErrors in functions that did not have the parameter, and both
+were swallowed, one emptying the grounding preview's plant index and one reporting the local
+model as unavailable. Asserted by making the sink raise and watching the part fail.
+
+Every answer now carries ground / model / validate / evidence / other and the slowest call, the
+log line keeps it, and describe-report reports the median of each phase across the window - per
+phase, because a request that spent 90 s in the model and one that spent 90 s waiting for the
+plant are the same `elapsed_s` and want opposite fixes.
+
+r54: the 150 s budget is not the lever, and a crash the sweep had been hiding.
+
+THE BUDGET IS A CEILING, NOT A TARGET
+TOTAL_BUDGET_S is 150 because ph-server gives a Describe forward 180 s, leaving 30 s of margin.
+Lowering it makes no call faster; it cuts drafts off sooner and turns answers into refusals. A
+run is long because calls are slow, not because the budget is loose. Three other candidates
+were ruled out by reading rather than guessing: the plant index is reused on an unchanged
+catalog version regardless of its 60 s TTL, num_ctx is set deliberately at 16384, and
+num_predict bites only on a runaway reply - where cutting it would produce a truncated draft
+and another repair round.
+
+So the honest answer is that nobody can say where a 150 s request goes. I tried to make the
+engine report it, and backed the attempt out: threading a recorder through this file meant
+editing call sites in three functions, two of which did not have it in scope, and BOTH mistakes
+were swallowed - one by `except Exception: index = None`, which quietly emptied the grounding
+preview's plant index, and one by the drafting loop's handler, which reported the local model
+as unavailable. A measurement that can change what it measures is worse than no measurement.
+It is worth doing properly, through a context variable rather than a parameter, and not at the
+end of a long session.
+
+A TEMPLATE NAMED NOTHING TOOK DOWN THE DRAFT
+The attempt was not wasted. `label_of` formats a scope proposal's label with
+`t.name.split()[-1]`, which raises on a blank name, and `.split` raises on a number or a dict -
+taking down the whole draft, served as an ordinary refusal.
+
+The fuzz sweep could not see it, and the reason I gave for that in r54 was WRONG. I wrote that
+the grounding preview was caching an index built from a different mutation. It is not: the sweep
+sets the TTL to 0 and `build_index` returns uncached at `ttl <= 0`. Checked by reverting the fix
+and watching the sweep stay green, which is what the claim should have rested on in the first
+place. r55 has the real reason.
+
+r53 is why a guard run took 33 minutes, beyond the 503s r52 removed.
+
+HALF THE RUN WAS RETRYING WHAT HAD ALREADY SPENT ITS BUDGET
+The four 503 rows were 1,535 s of a 1,982 s run, and half of each was the tool's own retry. A
+retry is worth it when the attempt failed FAST - the model was loading, or busy with someone
+else. It is worth nothing when the attempt failed slowly, because a slow 503 means the engine
+used its whole 150 s budget and the retry will use another. fire-guards now retries only a
+failure quicker than -RetryUnderSecs (60 s by default) and says which it decided and why.
+
+NOTHING KEPT THE MODEL LOADED
+No call set `keep_alive`, so Ollama's own default of five minutes applied: an 8 B model is
+evicted between runs of a tool that takes ten, and the reload is paid in full by the next
+request, on a budget that is counting. It is now sent on every call, 30m by default and
+settable with ORCH_OLLAMA_KEEP_ALIVE; empty defers to Ollama. Asserted on the PAYLOAD rather
+than on the constant, because a constant nothing sends is what this suite keeps finding.
+
+AND A FULL RUN IS NOT ALWAYS THE QUESTION
+Every leg is bounded by the 150 s budget, so nine cases plus a follow-through for each scope
+proposal is tens of minutes however fast everything else gets. Re-checking ONE case after a
+change cost the same as checking all nine:
+
+    .\tools\fire-guards.ps1 -Case state-rule,preference
+
+Names match loosely, so -Case state runs both state cases. The summary also names the three
+slowest cases and the run's length, so the next question about where the time went is answered
+by the tool rather than by reading a transcript.
+
+r52 is the regression the budget work introduced, found by running it on a slow plant.
+
+FOUR REQUESTS IN ELEVEN CAME BACK "THE MODEL IS UNAVAILABLE"
+A real run, 33 minutes, four rows like this:
+
+    repair-cycle +scope  503 llm_unavailable  320.6s
+    state-rule           503 llm_unavailable  340.2s
+    collision            503 llm_unavailable  303.8s
+    preference           503 llm_unavailable  340.0s
+
+The model was not unavailable. It answered, once, and the engine threw that away.
+
+`best` holds a VALID draft. A repair round only runs because the draft was NOT valid - so on
+the path this actually takes `best` is None, and a timed-out repair returned llm_unavailable,
+discarding attempt 1's draft and everything PremHist had already said about it. Before r43 the
+round never started and those problems were reported. Making the repair loop work made this
+strictly WORSE on a plant where the model is slow, and it took a real run to see it.
+
+Two corrections, both on both engines:
+
+A round is now started only when the time left is at least what the model has already needed on
+this request. `_call_seconds_within` answers "does a round fit in the budget", which is
+necessary and not sufficient: MIN_REPAIR_CALL_S is a floor on the budget, not a claim about the
+model. Where the first call took 100 s, a 45 s round cannot finish - it times out, and the whole
+request is lost to find that out. What the model has already done here is the only honest
+estimate of what it will do next.
+
+And a round that fails anyway no longer loses the answer before it. The draft, its problems and
+a note saying the repair was cut short come back instead of a 503.
+
+The two engines have now diverged on exactly this twice - r43 fixed the gate on one of them,
+and r49 found the other still carrying the dead version - so the parity is asserted rather than
+hoped for.
+
+r51 is the three things left over from that run, and the prompt-ordering item.
+
+THE SENTENCES ARE THE PRODUCT
+A rejected property is reported as "<symbol>: <reason>", and twelve of those reasons were
+written with the noun elided:
+
+    the gauge: flow is a shape's, true or false
+
+which reaches the operator as a typo of ours, in a sentence about their display, and never says
+what actually happened - that the value was dropped. Every one now begins "ignored '<key>'".
+And the key is trimmed before it is quoted back: the model writes "stroke," with the comma it
+meant as punctuation, and "ignored 'stroke,'" reads as our mistake rather than its.
+
+Scanned rather than listed, because a fragment added later would bring the shape back
+unnoticed. The first version of that scan was written with doubled backslashes inside a raw
+string, so the regex looked for a literal backslash and matched nothing - a check that could
+not fail, which is the thing this suite keeps finding. It is built where the escaping is
+unambiguous now, and reverting any fragment fails it.
+
+A GUARD THAT WORKED AND COULD NOT BE COUNTED
+The same run refused "the average bearing temperature in cubic metres per hour" with exactly
+the right sentence - "bearing Temp is in degC, and there is no attribute for volume flow in
+m3/h" - under a row reading "no rule fired". `quantity.unrelated` now tags both physics-gap
+refusals, and the registry scan fails if either stops emitting it.
+
+The two remaining guards from that run, `state.rule` and `threshold.rule_band`, did NOT
+misbehave: the model produced no colour rule and no band for them to act on. That silence is
+what r50's `request.unused` exists to speak for.
+
+WHAT THE PROMPT SHOWS, IN WHAT ORDER
+Tags are ranked by how many request nouns they match, on both engines, and capped with a note
+saying so. Elements the same. The calc engine ranks its attribute rows. The attributes of a
+NAMED ELEMENT in the display prompt were ranked by nothing and capped at nothing: they went in
+whatever order the historian returned them, all of them, so on a pump carrying thirty
+attributes the one the request is about could sit twenty-eighth on a very long line, with the
+model's attention spent on the twenty-seven before it. "a trend of the pump discharge pressure"
+is one of the two requests that came back covering neither word.
+
+They are ranked with calc_scope.attr_strength - the same function the calc engine uses, because
+the two engines should not disagree about what a request is about - capped at 24 with
+ORCH_DISPLAY_MAX_ELEMENT_ATTRS, and the line says how many it held back.
+
+r50 is what r49's display fix turned up the moment the display engine stopped refusing.
+
+THE DISPLAY FIX WORKED, AND THAT IS THE PROBLEM
+Both requests r48 refused after one model call now answer:
+
+    state-rule   r48: 422 no_draft  45.5s "stopped after 1 model call"
+                 r49: 200 ok=True  115.5s repairs=1
+    preference   r48: 422 no_draft  31.7s
+                 r49: 200 ok=True   86.9s repairs=1
+
+Look at what they return:
+
+    no-match     ok=True  missing: reactor, coolant, inlet, enthalpy  binding.no_match x4
+    state-rule   ok=True  missing: lamp, run, Tripped                 no rule fired
+    preference   ok=True  missing: discharge, pressure                no rule fired
+
+Same situation, opposite behaviour. `_no_match_notes` speaks only for a noun the draft REACHED
+FOR and could not find - it returns nothing at all when the draft made no placeholders - so a
+display that silently dropped part of the request came back ok=True with those words sitting in
+`missing` and not one note about them.
+
+The quiet one is the dangerous one. An operator reads a display titled for the request and has
+no way to know it does not cover "run state" or "Tripped". Before r49 they got a refusal; after
+r49 they get a plausible display that answers a different question. That is worse, and it is
+the family of defect this package exists to find.
+
+`request.unused` now names those words, once, in a sentence rather than one line per word, and
+never repeats a word `binding.no_match` already spoke for. The first version of that check took
+every word of the no-match note as already spoken, so the label in "drag a tag onto Lamp to bind
+it" suppressed the request's own "lamp"; only the quoted noun counts.
+
+And it is checked for being WIRED, not merely defined. Removing the one call left every
+assertion about the helper passing - correct code that nothing reaches, which is the shape of
+defect this package has now found five times.
+
+r49 is what the first run with a WORKING repair loop showed.
+
+THE REPAIR LOOP RAN
+After forty-five bundles, on a real plant:
+
+    repair-cycle +scope  200  True  36.3s  repairs=1  evidence.no_history, scope.redrafted
+    state-absent +scope  200  True  63.4s  repairs=1
+    collision            200 False 61.7s  repairs=1
+
+`threshold.unstated` fired on the needs_limits refusal, which r48 tagged, and `scope.redrafted`
+carried the sentence the whole proposal follow-through exists for: "this was drafted again for
+the scope you chose and came back DIFFERENT from the draft you read - check the body and the
+readback before approving." Four guards have now been seen to fire on a real plant, up from two.
+
+THE DISPLAY ENGINE HAD THE SAME DEAD LOOP
+Two display requests in that run were refused after ONE model call with a hundred seconds of
+budget unspent:
+
+    state-rule   422 no_draft  45.5s   "stopped after 1 model call(s)"
+    preference   422 no_draft  31.7s   "stopped after 1 model call(s)"
+
+`attempt > 1 and now + round_ceiling_s > deadline`, with a 162 s ceiling against a 150 s budget,
+is always true. It is the gate r43 removed from the calc engine, and r43 left this one alone, so
+the display engine has never asked the model twice either. The round is now sized to the time
+remaining here too, and the suite runs a real second ask rather than reading the source.
+
+ONE CAVEAT, NOT ONE PER ROUND
+The model's own note about a draft was appended per attempt. Free while nothing retried; the
+first real repair produced two:
+
+    the assistant noted: ... Use a new attribute like 'Flow Hourly Avg' instead.
+    the assistant noted: ... Use a new attribute like 'Flow 2' instead.
+
+Two suggestions about two bodies, only the later of which still exists by the time anybody reads
+them, and _dedupe cannot see it because the texts differ. The answer now carries the caveat for
+the draft it actually returns.
+
+AND THE TOOL SAYS WHEN IT HAS FINISHED
+Nine requests plus a second call for every scope proposal is eight to twelve minutes, and the
+console shows nothing while that happens. A transcript read halfway through looks exactly like a
+finished run that stopped early - which it was taken for, twice. The last line now reads DONE.
+
+r48 is what the first real run of r47 found, which is the bug r47's own test was written to
+catch and did not.
+
+THE REPAIR LOOP STILL COULD NOT RUN, AND NOW ANSWERED 503
+r43 sized each repair round to the time left and hands that over as the round's own timeout.
+The shipped default callee does not take one:
+
+    TypeError: _default_llm_call.<locals>.call() got an unexpected keyword argument 'timeout_s'
+
+raised inside the loop, where the handler turns any exception into llm_unavailable - a 503
+blamed on the local model for a defect in the caller. Two of nine guard cases died that way on
+a real plant. Before r43 the gate stopped the round starting, so the loop was merely dead;
+after r43 it was dead AND answered 503. Four bundles.
+
+r47 added a test that runs a real repair round and asserts `timeout_s` is passed. It passed,
+because it injects its own llm_call and a fake written `async def fn(messages, **k)` accepts
+anything. The test proved the argument was SENT. Nothing proved the shipped callee would take
+it. Both engines' wrappers now accept it, and the suite calls the REAL wrapper with exactly
+what the loop sends.
+
+FOUR GUARDS COULD NEVER BE SEEN TO FIRE
+The same run refused "flag when the bearing temperature is hot" with exactly the right reason -
+"the request gives no number, so 85 degC would be my judgement about this plant rather than
+yours" - on a row reading "no rule fired".
+
+`rules_fired` reads rule ids off notes, and a rule whose action is `refuse` was attaching none.
+The suite's reverse scan - a registered rule that nothing can emit - exempted every refusal, on
+the reasoning that a refusal has no draft to attach a note to. A refusal's result carries
+`notes` like any other, so that reasoning was wrong, and it cost four of seventeen guards their
+visibility: `threshold.unstated` and `scope.collision` were registered and referenced NOWHERE
+in either engine, so no answer could ever carry them.
+
+"Sixteen of seventeen guards have never fired" was being measured against a list holding ids
+nothing could produce. Both now tag themselves where they fire, the exemption is a named list
+with a reason each, and the two dataset rules that carry their id on a problem dict rather than
+a note are on it.
+
+...and the repair-cycle case drafted cleanly, so it never reached a repair. It now names the
+same attribute as both source and destination, which is what PremHist rejects.
+
+r47 is the three next steps off the r46 review, and the twelve crashes the second of them
+made visible.
+
+A FIX VERIFIED BY GREP
+r43's headline was that the repair loop could never run: a round's worst case, 162 s, was
+measured against a 150 s budget, so the gate held on every plant at every speed and MAX_TRIES
+was dead. The FIX for that was checked by three string matches against the source, with the
+honest note that "exercising the loop needs a whole grounded draft".
+
+So the loop body had still never executed. Not in the suite, where the only mentions of
+`repairs` in 1328 assertions were hand-written dicts handed to the report. Not in the field,
+where every run says repairs: 0. A fix verified by grep is the defect this package exists to
+find, standing on the most important repair of the stretch.
+
+The deep part derives a whole grounded draft already, so the loop is reachable from there.
+PremHist now rejects the first draft and accepts the second, and the round is checked for the
+three things no string match can see: that `timeout_s` is a parameter the injected llm_call
+accepts (a signature that refuses it raises TypeError inside the loop, where the handler turns
+it into a 503 blamed on the model), that PremHist's own complaint reaches the second call, and
+that the second answer is adopted. Reverting r43 now fails eight assertions instead of three.
+
+...and the baseline was costing three model calls, not one. The fixture's window read
+TagAvg(..., '-1h', 'now'); a bare '-1h' has no anchor, so it is not a time expression - the
+engine's own prompt documents '*-1h' - and _body_reads counted it as a TAG the body reads.
+Every baseline draft was told "the body reads '-1h', which is not in needs" and spent both
+remaining attempts failing to fix something that is not a tag. Free while the repair loop
+could not run. Two wasted model calls a draft from the moment it could.
+
+A BUG IS NOT A REFUSAL
+Both engines wrap drafting so they never raise, and that guard answered `no_draft` - the same
+code, and the same 422, as a considered "I can't draft that". Four defects this stretch lived
+in that gap: a constant written from memory, a typo behind a module alias, a wrong-arity call,
+and a name shadowed 800 lines from its reader. Each served every request as an ordinary
+refusal. A crash now says `internal_error` and answers 500, and the traceback is kept - in the
+local log, never in the answer, because PremHist's viewer shows `reason` to whoever asked and
+a stack trace is not a thing to put in front of an operator.
+
+AND TWELVE CRASHES THAT WERE ALREADY THERE
+The fuzz sweep said "junk inside a PremHist answer never breaks the pipeline (5005 calls)" and
+could not fail for two of its five entry points: they go through the never-raises guard, so a
+crash was caught inside, served as a refusal, and counted as a pass. Thousands of those calls
+were checking that a function written not to raise does not raise.
+
+With a crash visible, the same sweep found twelve distinct sites and about ninety instances.
+Two root causes. `x.get(k) or []` replaces a FALSY value, not a wrong TYPE, so a historian
+answering `attributes: 1.0` passed straight through to the next `for`. And a list or a dict
+reaching a dict key or `.lower()` - including, in `_unit_class`, the lru_cache added in r35,
+which hashes its argument BEFORE the body's own `str(u or "")` can make it safe: the same call
+worked in r34.
+
+The sweep now names the file and the function it crashed in, read off the traceback the engines
+keep. Over 5,588 mutations, "TypeError" and a line to find is a puzzle; "@ _majority_tag
+(calc_scope.py:296)" is a finding.
+
+A DOCUMENT THE VIEWER SENDS AND THE TOOL DID NOT
+fire-guards accepts a scope proposal with `context.scope_try` and sent no `current`, so the
+engine drafted the request again from nothing. The viewer sends the proposal's own document -
+the person accepted a calc they had just read - and the engine compares the two and says so
+when the model answers differently. That comparison had never run anywhere. It does now.
+
+r46 fixes the tool that was written to collect refusals and was throwing them away.
+
+A REFUSAL IS AN HTTP ERROR
+The first real run of fire-guards.ps1 reported five of nine cases as FAILED. Three of those were
+guards working. `routes_common.STATUS` maps the engine's deliberate refusals onto HTTP:
+
+    needs_limits -> 422      no_draft -> 422      too_broad -> 422      llm_unavailable -> 503
+
+and `Invoke-RestMethod` RAISES on a non-2xx, so the script printed the exception and discarded
+the body - the very answers it exists to collect. "flag when the bearing temperature is hot"
+came back 422, which is almost certainly the threshold guard asking for the number instead of
+inventing 90, and the run recorded it as a failure to connect.
+
+It now reads the body on any status, the way tools\diagnose-describe.ps1 always has, and prints
+the HTTP code beside the engine's own. A tool for finding out whether guards fire cannot treat
+a guard firing as an error.
+
+The two 503s were the local model unavailable under back-to-back requests, not a result: there
+is one retry after a pause now, and three seconds between cases.
+
+AND THE PROPOSAL GETS FOLLOWED THROUGH
+Two more cases - repair-cycle and state-absent - ended at `code: scope_proposal`. That is R240
+working: a draft for a scope the person did not pick is a proposal and the answer stops there. But
+it means neither request ever reached PremHist's validation, so the guard each was aimed at was
+never touched, and the repair loop in particular still cannot be exercised from here at all.
+`context.scope_try` is the viewer's click, so the script now makes it: the same request again,
+pinned to the scope the proposal named, reported as a `+scope` row.
+
+A SCAN THAT COULD HAVE SEEN IT
+The defect was in PowerShell and every assertion in this suite reads Python, so nothing could.
+`part_psnet` reads the .ps1 files as text: a POST must not go through Invoke-RestMethod, and a
+file that posts to a draft endpoint must read the body off the exception and print the status. A
+GET of /health is left alone - there a non-2xx means unhealthy and the body carries nothing.
+
+It also closes a claim this file has been making for several bundles. "All 10 .ps1 files parsing
+clean and ASCII-only" was done by hand each round: a statement about my care, not about the files,
+and the count was wrong - there are 11. The first version of the check counted braces, parens and
+quotes the way the hand check did, and reported qa-common.ps1 as BROKEN. It is not: the extra `)`
+is inside the format string `"  {0,3}) {1,-34}"` and the odd quote is inside '[\s"]'. A counter
+cannot tell a delimiter in code from one in prose, so it called a correct file defective - which
+is precisely the failure this bundle exists to fix, an instrument misreading correct behaviour as
+a fault. It now asks PowerShell's own parser, wherever one is on PATH, and skips with a reason
+where there is none. On the Windows machine there always is one, which is where it matters: a
+.ps1 with a syntax error is not a failing test there, it is a tool that cannot be run.
+
+WHAT THE FIRST RUN DID ESTABLISH
+`binding.no_match` fired on a real plant, four times in one answer - the first guard other than
+evidence.no_history ever to do so outside a fixture. And r44's rewritten no-frames note came
+back exactly as intended: "no calc on this plant writes frames ... that is the plant's shape,
+not a historian that has stopped recording".
+
+r45 makes the new tool readable on the machine it was written for.
+
+A CONSOLE THAT DOES NOT SHOW CHILD OUTPUT
+Every silence in this install's terminal today has one cause, and it is not the tools. Output
+from the SESSION's own commands reaches the scrollback; output from a child process does not:
+
+    .\start-premhist-qa.ps1                            shown
+    powershell -File ...\apply-patch.ps1               nothing
+    python-describe\python.exe tools\verify-fixes.py   nothing - yet 374 lines when teed to a file
+    git status                                          nothing
+    powershell -File .\tools\fire-guards.ps1           nothing
+
+`git status` printing nothing is not a thing that happens, which is what settles it. The tools
+were running correctly and reporting into a void, and several rounds were spent wondering
+whether they had run at all.
+
+So `fire-guards.ps1` writes every line it prints to `fire-guards.txt` beside its saved answers.
+A tool whose findings exist only on a screen that may not show them is a tool that cannot be
+trusted to have run - and this one exists to answer whether SIXTEEN guards work, which is not a
+question to leave to a scrollback.
+
+r44 is the evidence step, and a new tool for the thing this package has never done: watch its
+own guards fire on a real plant.
+
+SIXTEEN OF SEVENTEEN GUARDS HAVE NEVER FIRED
+The guard counts added in r36 have now seen real traffic, and the answer is that one rule has
+ever fired: `evidence.no_history`. Everything else - including three rules shipped the same day -
+exists only in fixtures I wrote. A guard that has only ever run against its own fixture is a
+guard nobody has seen work, and the repair loop proves the point: it was unreachable for
+forty-three bundles and no test noticed, because every test called the pieces rather than the
+loop.
+
+So `tools\fire-guards.ps1` aims one request at each guard in turn - a threshold with no number,
+a colour rule keyed on a state the tag never reports, a binding in the wrong dimension, a calc
+that writes what it reads - prints which rules fired, and saves every answer. It approves
+nothing. It is the first way to ask whether a guard works rather than whether its helper does.
+
+A HISTORIAN THAT HAD NOT STOPPED RECORDING
+"this historian has recorded no frames at all since -7d" is true on a plant with no frame calc,
+and it reads as a historian that has stopped. It read that way to me: I passed it on as a fault
+in the plant before checking what a frame is. A frame is written by a frame calc; a plant with
+none will never hold one, and that is its shape rather than a failure.
+
+The evidence pass already fetches the calc list for the duplicate check, so it now knows which
+case it is:
+
+    no calc on this plant writes frames, so there is no history to check this draft against -
+    that is the plant's shape, not a historian that has stopped recording
+
+and, where frames ARE written here and none exist, it says that instead, with how many calcs
+write them. "Nobody writes frames" and "we could not tell" stay different answers.
+
+Two assertions changed with it. One of mine was a source-text check and is now behavioural; one
+that already existed was asserting the old wording, and its real intent - that the note is said
+ONCE - is what it tests now.
+
+r43 is the three open items and the headroom. The headroom work found that a whole feature had
+never been able to run.
+
+THE REPAIR LOOP COULD NEVER RUN
+A repair round must be able to FINISH inside the budget, not merely start inside it - a rule
+added after a round begun at 149.9 s of a 150 s budget ran on to ~312 s. The arithmetic made it
+absolute. One round's worst case is the per-call timeout plus its retry: 162 s at the shipped
+120 s, against a 150 s budget. So
+
+    now + 162 > t0 + 150
+
+held even when the first call had taken 30 seconds. No repair round could EVER start, on any
+plant, at any speed. MAX_TRIES = 3 was dead, and every draft PremHist rejected came back as a
+failure that one round would have fixed. Seven real requests reported `repairs: 0`, and that was
+not luck.
+
+A repair is now SIZED to the time that is actually left, as its own per-call timeout:
+
+    first call   repair gets   finishes by
+         30 s          85 s        144 s
+         45 s          74 s        144 s
+         92 s          37 s        144 s
+        120 s             -        no repair: too little left to be worth starting
+
+The budget is still never exceeded - it is now the thing bounding the call rather than the thing
+forbidding it. That is the headroom: p95 of 92.5 s against 150 s leaves 37 s of repair, where
+before it left none.
+
+A DRAFT REVIEWED, A DIFFERENT ONE APPROVED
+Accepting a proposed scope threw the reviewed document away (`current if same else None`, because
+the scope was changing) and drafted the request again from nothing. The model is not
+deterministic: the same request produced "Hourly Flow Average" and "Hourly Flow Avg", with the
+trigger's offset appearing and disappearing. So a person read one calc, clicked the scope, and
+approved another, with nothing saying so.
+
+The document already drafted FOR the clicked scope is now kept and shown to the model as the calc
+in hand. And if the redraft comes back different anyway, the answer says so - the engine cannot
+promise the model repeats itself, but it can refuse to let a substitution pass unmentioned.
+
+A FREE NAME, INSTEAD OF "PICK A NEW ONE"
+An output name already in use was answered with "name a NEW output attribute" and nothing else:
+the model had just collided once and was asked to guess again, at a repair round each time - and
+until the fix above, there was no repair round to be had. The plant's own rows say which names
+are free, so the repair now names one: "'Hourly Flow Average 3' is free on this plant".
+
+THE ONE CALL THAT IS NOT READ-ONLY
+The dry run writes a run id PremHist keeps. It is off by default, it was passed to the service
+only by inheritance, and when it was on nothing said so - an operator found out from the evidence
+block of a draft. It is passed deliberately now, and the start summary says "Dry run: ON".
+
+r42 corrects the number r41's traffic produced. The engine was right; the report was not.
+
+0 OF 6, WHEN SIX FULL CALCS HAD BEEN DRAWN
+The first real traffic put six calc requests through, and the report said
+
+    produced   0 of 6  (0% drew or drafted something)
+
+while every one of the six had drawn a complete calc with its readback, its ten instances and
+its cost. They came back as `scope_proposal`: R240 says a valid draft for a scope the person did
+not pick is a PROPOSAL, never applied without their click, and the request named no scope, so
+the engine proposed the one it had used. That is the rule working. The report simply did not
+count it, because PRODUCED was {draft, edit}.
+
+So the produced rate measured whether a request FINISHED, and called it "drew or drafted
+something" - which is a statistic disagreeing with what the person was handed, exactly the
+failure r41 fixed for the guard counts, one line further down the same file. It now reads
+
+    produced   6 of 6  (100% drew or drafted something)
+    awaiting   6 of 6 need a scope to click (scope_proposal)
+
+Both facts, neither buried: `needs_limits` is deliberately NOT counted as produced, because
+there the engine is refusing to let the document stand until a number it will not invent is
+supplied.
+
+r41 is the first bundle shaped by REAL traffic. Two Describe requests against the seeded plant
+found two defects that 1,220 assertions did not, and confirmed one feature working.
+
+EVERY EM-DASH ARRIVED BROKEN
+A drafted calc came back carrying
+
+    "off \u00e2\u20ac\u201d set ORCH_CALC_DRY_RUN=1"      and      "3 \u00c3\u2014 its longest normal gap"
+
+where the engine had written an em-dash and a multiplication sign. FastAPI's default media type
+is bare `application/json`. JSON is UTF-8 by RFC 8259 and the type takes no charset parameter,
+so that is correct - and Windows PowerShell 5.1, the client this package is actually tested
+from, falls back to Latin-1 when no charset is declared. The engine's text is full of em-dashes,
+arrows and units written properly, so the readback, the notes and the refusal reasons were all
+corrupted: the exact sentences this package spends every round making precise, mangled for the
+only client anybody uses. The responses now declare `charset=utf-8`; every other client ignores
+it.
+
+A NOTE THE PERSON SAW AND THE STATISTICS DID NOT
+The same draft showed the note "this historian has recorded no frames at all since -7d" and
+carried NO `note_rules`, because r36 tagged the guards and left calc_evidence's notes untagged.
+The guard report would have said "0 of 2 requests drew a note" under answers that drew one, and
+a statistic that disagrees with what the person was shown is worse than no statistic. Those
+notes are tagged now - duplicates, no history, a quiet asset, and a dry run that produced
+nothing.
+
+The registry check caught the tagging but then failed it, because the scan read only the two
+engines: four correctly tagged rules were reported as never firing. A scan that does not read
+everywhere notes are written cannot answer the question it is asked, so it reads calc_evidence
+too.
+
+WHAT WORKED
+The derived description shipped in r37 came back from a real draft:
+
+    Shows 1 trend of Feed Flow & Bearing Temp, over 1h, on /Pump Station/Pump P-501.
+
+and the calc engine proposed a scope rather than guessing one ("This fits better as each
+Centrifugal Pump (10 pumps)") on a request that named no scope at all.
+
+r40 fixes the field r39 fixed. Running it on a real install is what found it.
+
+THE FIELD THAT STUTTERED ITS OWN NAME
+r39 made /health look for a version-shaped line in VERSION.txt instead of taking the first line
+blindly. It then returned that line WHOLE. The real file reads
+
+    version: 0.1.0-qa.20261031.5780466
+
+so /health answered `version: "version: 0.1.0-qa.20261031.5780466"`, and a bug report quoting
+the field read "version: version: 0.1.0-...". A leading label is now stripped, whatever its
+separator, as long as something version-shaped survives it.
+
+Worse than the defect: a test of mine PINNED it. I asserted that a labelled line "is taken
+whole" - an assertion that recorded what the code did and read like a rule, which is the exact
+thing the gap ledger exists to stop, written three rounds after the ledger. Nothing here caught
+it. Running it on Nathan's machine did, in one line of output.
+
+A second assertion in the same part was labelled "stripping never leaves a bare build number".
+It does not test that: "build 5780466" has no dot, so it is not version-shaped and never reaches
+the stripping - removing the guard entirely leaves the assertion passing. Found by mutating the
+guard and watching nothing fail. It now says what it actually checks, and the guard is marked as
+insurance rather than as something the suite covers.
+
+r39 is r38 plus a defect that r38's own work exposed: /health has never reported a version.
+
+A FIELD THAT LOOKED LIKE AN ANSWER
+Confirming the restart meant reading /health, and it answered:
+
+    version             uptime_s
+    -------             --------
+    PremHist QA package    273.6
+
+`version` is documented as "what a bug report quotes". It took the FIRST LINE of VERSION.txt,
+and on a real install that line is a title - so the field has carried a name and no version
+since the route was written, and nothing said so. A bug report quoting it says "PremHist QA
+package", which identifies nothing. That is the shape of defect this package keeps finding
+everywhere except in its own health route.
+
+It now looks for a version rather than assuming which line holds one: the first line containing
+something version-shaped (0.1.0, 2.4, 1.0.0-qa.20261031.5780466), failing that the install
+folder's own name, which carries it on a default install, and failing both the first non-empty
+line as before - a title is still better than nothing for a bug report, but it is the last
+resort now rather than the first answer. A bare build number is not a version and is not taken
+for one.
+
+`uptime_s` was right all along, and is what proved the restart: 273.6 seconds against a patch
+applied minutes earlier.
+
+r38 is r37 plus one line that was missing for thirty-seven bundles: which bundle is installed.
+
+WHICH BUNDLE IS THIS?
+Two starts, before and after a patch, printed the same six healthy parts and differed only in
+their process ids. A successful start said the stack works and nothing whatever about whether
+the patch had landed - and that is precisely the gap the aborted r25 run fell through, reporting
+success from end to end while copying a stale bundle over the install.
+
+apply-patch.ps1 has copied its manifest into tools\ as the record of what was applied since r19.
+Nothing read it. The start summary now does:
+
+    Patched files:   bundle r38 of 2026-11-15
+
+and says "none applied" when there is no manifest at all, rather than printing nothing and
+letting a clean start imply a patched one. The expression that reads it is checked against the
+shipped VERIFY.txt by the suite, from both ends: a reworded header and a reworded pattern each
+fail, because the two drifting apart would turn the line into "names no bundle" while every
+other check still passed.
+
+r37, included below, is the datasets, the descriptions, idle data and the produced rate. The
+dataset work found a silent wrong answer of the same shape as r32's, one level out.
+
+TWO DATASETS, ONE TAG NAME
+A site running two collectors, or a live dataset beside a simulation one, holds the same tag
+name twice - and the two points can differ in units and in meaning. `units_of` matched by NAME
+and returned the first point it found, so a need bound to `tag("SIM", "PMP-101.PV")` was checked
+against the PLANT point's units. A flow need on a tag reading percent was accepted in silence,
+because the other PMP-101.PV is in m3/h. That is the r32 `bound[0]` defect again, one level out:
+the same mistake, in a different index.
+
+Three things follow. A reference that names a dataset is now resolved in that dataset, and
+nowhere else. A reference that names a dataset holding nothing of that name is refused rather
+than quietly resolved against another. And a bare name that more than one dataset holds is
+asked about, naming each dataset and what it reads:
+
+    2 datasets hold a tag called PMP-101.PV - 'PLANT' (m3/h) and 'SIM' (%) - so which one is
+    meant has to be said, not guessed
+
+An unambiguous name needs no dataset, as before. The parser already read the dataset off
+`tag("ds", "name")` and threw it away; it is kept now, by the same expression, so the two cannot
+disagree about what a reference looks like.
+
+A CLEAN DRY RUN IS NOT A USEFUL ONE
+"Dry run: no problems" was reported for a calc that produced nothing at all. A calc whose every
+input has stopped updating runs perfectly and returns nothing, and saying only that it was clean
+is how a person approves a calc that can never fire. The reply is documented as
+`{dry_run_id, hash, problems, ...}` and does not say what the rest holds, so the count is read
+only where the reply actually carries one - and "it produced nothing" and "nobody said how much"
+are now reported as the different facts they are, rather than both as silence.
+
+A DISPLAY THAT SAYS WHAT IT SHOWS
+Every drafted display shipped with `description: None`. The model is never asked for one and
+nothing filled it in, so the viewer showed nothing where the explanation belongs and a display
+found later by somebody who did not ask for it had only its title to go on. It is now derived
+from the symbols - not asked of the model, which is the point: a model writing a description can
+describe what it meant to draw, and this can only describe what is on the canvas.
+
+    Shows 2 trends of Feed Flow, Outlet Flow; 1 state lamp of Run State, over 8h, on
+    /Plant/Train A.
+
+It costs no call, cannot disagree with the drawing, and a display being EDITED keeps whatever
+description it already had, which may be the person's own words.
+
+THE PRODUCED RATE, FROM THE QUIET SIDE
+Every guard added raises the chance of a correct request being turned down, and nothing measured
+that: the suite proves each guard FIRES, never that it stays quiet on ordinary work. There is
+now a corpus for the quiet half - twenty-two natural bindings on a plant that is nothing but
+ordinary, each attribute asked for by its own word. None is refused today, and a tightening that
+costs produced rate fails there first.
+
+A NAME DEFINED TWICE
+Writing the describer added a `_KIND_WORDS` to display_authoring, which already had one 800
+lines below mapping the other way and read by seven places. The new one was shadowed at import;
+had it been defined second it would have broken all seven. Nothing could see it, because every
+name involved WAS defined - which is all the r35/r36 scans ask. The scan now reports a
+module-level name assigned twice, skipping a refinement like `ROOT = os.path.abspath(ROOT)`
+where the earlier line is still live. It found one more: a dead duplicate in verify-fixes.py.
+
+The first draft of that check shadowed the enclosing loop's `targets` - inside the check written
+to catch a name being clobbered - which broke the alias scan silently. The suite caught it,
+because the alias scan asserts how many modules it actually read.
+
+1549 behaviour assertions and an empty gap ledger, 320 verify checks, 1199 differential
+comparisons at 0 regressions and 10 intended differences, 7,628 fuzz calls through both drafting
+engines at 0 escapes, and all 11 .ps1 files ASCII-only and parsing clean under PowerShell's own
+parser - which the suite now checks rather than me, and which on the first run called a correct
+file broken until it stopped counting delimiters and asked the parser.
+
+start-premhist-qa.ps1 has to be run on the Windows machine; nothing here can stand in for it.
+
 
 FILE                                          SHA256[0:16]       LINES
 --------------------------------------------- ------------------ -----
-README-QA.md                                  ac4ad007d6f908c5     213
-apply-patch.ps1                               7ef51c85ce1632dc     277
-describe/describe_app.py                      159ee367562c64b9     216
-describe/orchestrator/calc_authoring.py       6151ed1b3f93b0a6    2548
-describe/orchestrator/calc_describe_log.py    79f86eb80605f82d     144
-describe/orchestrator/calc_scope.py           a1df144640a5b9d1    1000
-describe/orchestrator/describe_log_io.py      4a443d0223f0176a     189
-describe/orchestrator/display_authoring.py    8bf2e5bcb461cf15    7359
-describe/orchestrator/display_describe_log.py cb8e0ca4ab1317ff     191
-describe/orchestrator/display_glyphs.py       39f844b6a9e4288b     630
-describe/orchestrator/display_pipes.py        65441c33cc083d00     785
-describe/orchestrator/llm_runtime.py          eb89960ddd6aba4a     624
-describe/orchestrator/settings.py             10fefb40594291dd     237
-describe/routes_calcs.py                      853f58386cc52471     125
-describe/routes_common.py                     0c1bac12f1ff917f     161
-describe/routes_displays.py                   cacede043c71bf64      95
-describe/routes_selftest.py                   ef434ff048b43580     240
-qa-common.ps1                                 dc3a465e7a5d4620     444
+README-QA.md                                  86660d70cd431979     365
+apply-patch.ps1                               063eac5edac260c8     385
+qa-common.ps1                                 05f2e7379dbec378     449
 seed_examples.py                              79a47efbbd02fb65     250
 setup-premhist-qa.ps1                         cbd00abf65eaab41     234
-start-premhist-qa.ps1                         4ca0ee7aeee81ccb     342
+start-premhist-qa.ps1                         5e6c962870b5bba3     367
 stop-premhist-qa.ps1                          7a826b28a3fbbf9f      53
 switch-describe-model.ps1                     be586b37875e9561      98
+uninstall-premhist-qa.ps1                     aecef08ce426cf03      83
+describe/describe_app.py                      5b8cf880134b9f5a     276
+describe/routes_calcs.py                      853f58386cc52471     125
+describe/routes_common.py                     eb5c72c5b1a9263c     190
+describe/routes_displays.py                   cacede043c71bf64      95
+describe/routes_selftest.py                   ef211ce9fb5260c3     386
+mcp/ph_mcp_describe.py                        004f9e1b1f7c5cd1     199
 tools/ci-glyph-catalog.cmd                    d4138c0af2698fa5      36
 tools/ci-glyph-catalog.sh                     5170a4050c4b8ec5      59
-tools/ci-glyph-catalog.yml                    1905e1dab938a159      50
+tools/ci-glyph-catalog.yml                    92ff60efa5e4b8a1      63
 tools/ctrlc-broadcast-test.ps1                4a732aea69da9857     170
 tools/describe-report.cmd                     e43099c424ca4774      26
-tools/describe-report.py                      ac41403a101282b5     382
-tools/diagnose-describe.ps1                   81e1d5c7ec7b636d     250
+tools/describe-report.ps1                     1db2afa5c346aad8      89
+tools/describe-report.py                      179814808b5f25de     745
+tools/diagnose-describe.ps1                   bc4b482c0848493f     250
+tools/diff-test.py                            2391a7d526cd6e56     632
+tools/fire-guards.ps1                         decd00ef73fac80d     239
 tools/gen_glyph_catalog.py                    282d184b69937d43     446
 tools/glyphs.cmd                              7c03e16bb6518ebe      25
-tools/verify-fixes.py                         4c8c5eb35c26a45b     408
-tools/why-describe-wont-start.ps1             c273efaab864ee7a     189
-uninstall-premhist-qa.ps1                     aecef08ce426cf03      83
+tools/mutate.py                               f4c798d6c482c760     446
+tools/run-tests.py                            35cc61bdb3dd577f    6880
+tools/verify-fixes.py                         926af81449455035    1183
+tools/why-describe-wont-start.ps1             f6aeb8aff6544b48     189
+describe/orchestrator/asset_links.py          6cdd3204bb0bb17a     663
+describe/orchestrator/calc_authoring.py       829df5e8266471c5    3534
+describe/orchestrator/calc_describe_log.py    dd2ae03aaefbaa07     269
+describe/orchestrator/calc_evidence.py        522270a388452629     561
+describe/orchestrator/calc_scope.py           3098505bb23b58f9    1876
+describe/orchestrator/describe_log_io.py      4a443d0223f0176a     189
+describe/orchestrator/display_authoring.py    fd216b6bd2234571    8603
+describe/orchestrator/display_describe_log.py cce1ad95fe7415b3     257
+describe/orchestrator/display_glyphs.py       39f844b6a9e4288b     630
+describe/orchestrator/display_pipes.py        65441c33cc083d00     785
+describe/orchestrator/llm_runtime.py          96e7191d45a99096     637
+describe/orchestrator/premhist_rest.py        6c9d567db6b9d414     421
+describe/orchestrator/semantic_grounding.py   7aac8a5d85c83574     180
+describe/orchestrator/settings.py             10fefb40594291dd     237
+describe/orchestrator/thresholds.py           7c60151067a916d6     318

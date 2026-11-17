@@ -32,6 +32,7 @@ Pure functions over the index except `build_index` (reads). Nothing here saves a
 
 from __future__ import annotations
 
+import contextvars
 import asyncio
 import copy
 import inspect
@@ -40,10 +41,47 @@ import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-MAX_INDEX_ELEMENTS = 300           # element reads for the plant index (each one GET)
+# ── the caps ──────────────────────────────────────────────────────────
+#
+# Two different jobs, and conflating them is what kept the index small. `MAX_INDEX_ELEMENTS`
+# decides what the engine KNOWS; the others decide what the prompt SHOWS. Only the second kind
+# costs tokens, so the first can be raised a long way as soon as reading it is no longer serial
+# (see `_read_elements`) and the index is only rebuilt when the plant changes (r17's version key).
+#
+# Every one is settable without a code change, because the right number depends on the plant.
+MAX_INDEX_ELEMENTS = 2000          # element reads for the plant index; env ORCH_PLANT_INDEX_MAX
+INDEX_CONCURRENCY = 8              # element reads in flight at once; env ORCH_PLANT_INDEX_READERS
 MAX_ASSET_LINES = 40               # points scope: "template | attribute" lines in the asset map
 MAX_ASSET_ENTRIES = 6              # tag = element entries shown per line (+ every one the request names)
 MAX_EXTRA_POINTS = 24              # points scope: tags added to TAGS found because their asset matches
+
+INDEX_MAX_ENV = "ORCH_PLANT_INDEX_MAX"
+INDEX_READERS_ENV = "ORCH_PLANT_INDEX_READERS"
+ASSET_LINES_ENV = "ORCH_ASSET_MAP_LINES"
+
+
+def int_env(name: str, default: int, lo: int = 1, hi: int = 1_000_000) -> int:
+    """An integer setting from the environment, clamped. A value that is not a number is the
+    default rather than a crash: a typo in a start script must not stop Describe."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(hi, int(float(raw))))
+    except (TypeError, ValueError):
+        return default
+
+
+def index_max_elements() -> int:
+    return int_env(INDEX_MAX_ENV, MAX_INDEX_ELEMENTS, 1, 200_000)
+
+
+def index_readers() -> int:
+    return int_env(INDEX_READERS_ENV, INDEX_CONCURRENCY, 1, 32)
+
+
+def asset_map_lines_cap() -> int:
+    return int_env(ASSET_LINES_ENV, MAX_ASSET_LINES, 1, 400)
 
 
 # ── words ─────────────────────────────────────────────────────────────
@@ -105,6 +143,69 @@ def fold_text(s: Any) -> str:
     """The text with Unicode dashes / hyphens folded to "-", odd spaces to " ", and soft hyphens
     and zero-width characters removed (see _FOLD_T)."""
     return str(s if s is not None else "").translate(_FOLD_T)
+
+
+class Spend:
+    """Where one request's seconds went, so a slow draft can be explained rather than guessed at.
+
+    Lives here because BOTH engines need it and this package's standing rule is that a shared
+    helper is defined once - the display engine deliberately has no unit classifier and no
+    threshold reader of its own, and a second copy of this would be the same mistake.
+
+    Reached through a context variable, never passed down: an earlier attempt threaded a recorder
+    as a parameter and had to edit call sites in three functions, two of which did not have it in
+    scope. Both NameErrors were swallowed - one by `except Exception: index = None`, which quietly
+    emptied a plant index, and one by a drafting loop's handler, which reported the local model as
+    unavailable. A measurement that can change what it measures is worse than no measurement, so
+    `spent` below cannot raise."""
+
+    __slots__ = ("ground_s", "model_s", "validate_s", "evidence_s", "suggest_s",
+                 "calls", "slowest_call_s")
+
+    def __init__(self) -> None:
+        self.ground_s = self.model_s = self.validate_s = self.evidence_s = 0.0
+        # `suggest_s` is the display engine's refusal path and nothing else. `_suggest_semantic`
+        # reaches `llm_runtime.call_ollama_embeddings` - a NETWORK call, on the way to telling the
+        # tester "I could not draw that". It was untimed, on an answer that carried no breakdown
+        # at all, so "why was that refusal slow" had two blind spots stacked on each other. It
+        # gets its own name rather than folding into model_s: hidden inside the number everyone
+        # already reads, an embedding call nobody knew was there would stay unknown.
+        self.suggest_s = 0.0
+        self.calls = 0
+        self.slowest_call_s = 0.0
+
+    def add(self, what: str, took: float) -> None:
+        setattr(self, what, getattr(self, what) + took)
+        if what == "model_s":
+            self.calls += 1
+            self.slowest_call_s = max(self.slowest_call_s, took)
+
+    def as_dict(self, total_s: float, include: Sequence[str] = ()) -> Dict[str, Any]:
+        """The phases, plus whatever time none of them accounts for.
+
+        `include` names the phases this engine HAS. The display engine never calls PremHist's
+        validate, so reporting validate_s: 0 for it would read as "that step was instant" rather
+        than "there is no such step"."""
+        keys = tuple(include) or ("ground_s", "model_s", "validate_s", "evidence_s")
+        known = sum(getattr(self, k) for k in keys)
+        out: Dict[str, Any] = {k: round(getattr(self, k), 2) for k in keys}
+        out["other_s"] = round(max(0.0, total_s - known), 2)
+        out["slowest_call_s"] = round(self.slowest_call_s, 2)
+        return out
+
+
+SPEND: "contextvars.ContextVar[Optional[Spend]]" = contextvars.ContextVar(
+    "premhist_spend", default=None)
+
+
+def spent(what: str, took: float) -> None:
+    """Record `took` seconds against `what`. NEVER raises, for the reason in Spend."""
+    try:
+        sp = SPEND.get()
+        if sp is not None:
+            sp.add(what, took)
+    except Exception:                                # noqa: BLE001
+        pass
 
 
 def name_key(s: Any) -> str:
@@ -180,6 +281,28 @@ async def _g(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
 
 # ── the plant index ───────────────────────────────────────────────────
 
+MAX_STATIC_TEXT = 300              # characters of a static attribute's value kept on the index
+
+
+def _static_text(v: Any) -> Optional[str]:
+    """The human text of a lossless attribute value (API.md §9.1: `{kind, text, bits?}`), or None.
+
+    Written against the FORM rather than one `kind`, because the same field is served as
+    `{"kind": "string", "text": "Acme Pumps"}`, as `{"kind": "f64", "text": "75", "bits": …}`, and
+    (on some builds) as a bare string. A reference to another asset is text in any of them, and
+    `asset_links` only follows a value that resolves to a real element, so reading one shape too
+    many costs nothing and reading one too few would lose a plant's topology."""
+    if isinstance(v, str):
+        return v[:MAX_STATIC_TEXT]
+    if not isinstance(v, dict):
+        return None
+    for k in ("text", "value", "string"):
+        got = v.get(k)
+        if isinstance(got, str) and got:
+            return got[:MAX_STATIC_TEXT]
+    return None
+
+
 class Element:
     __slots__ = ("id", "name", "path", "parent", "template", "template_name", "attrs")
 
@@ -201,7 +324,16 @@ class Element:
                 "kind": v.get("kind"), "units": a.get("units"),
                 "tag": ({"dataset": tag.get("dataset"), "name": tag.get("name"),
                          "eng_units": tag.get("eng_units"), "point_type": tag.get("point_type")}
-                        if tag and not v.get("missing") and tag.get("name") else None)}
+                        if tag and not v.get("missing") and tag.get("name") else None),
+                # The value's own text, which used to be dropped here. A site that models plant
+                # topology at all models it in an attribute like "Discharges To" — so throwing the
+                # value away meant PremHist served the only record of what joins what and nothing
+                # read it. `asset_links` reads it; everything else still uses `kind` and `units`.
+                # the RAW value, not the normalised `v`: a build that serves a static as a bare
+                # string ("value": "/Plant/Tank T-2") rather than `{kind, text}` has `v` == {}
+                # above, and its topology would be invisible. Reading the raw field changes
+                # nothing else - `kind`, `units` and `tag` are untouched.
+                "value": None if tag else _static_text(a.get("value"))}
 
 
 class Template:
@@ -215,14 +347,50 @@ class Template:
         self.elements: List[int] = []
 
 
+def _majority_tag(bound: Sequence[Tuple["Element", Dict[str, Any]]],
+                  declared: Any) -> Tuple[Any, Any]:
+    """The (units, point_type) MOST of these bindings report, not the first one's.
+
+    Ties are broken on the text so the answer never depends on the order elements came back in -
+    which is the whole point: an attribute bound in two units used to answer differently
+    depending on which asset the historian listed first."""
+    counts: Dict[Tuple[Any, Any], int] = {}
+
+    def _hashable(x: Any) -> Any:
+        """A tag field holds whatever the historian put there. A list or a dict reaching this
+        dict key raised "unhashable type", and the drafting guard served that as a refusal."""
+        return x if isinstance(x, (str, int, float, bool, type(None))) else str(x)
+
+    for _e, tg in (bound if isinstance(bound, list) else []):
+        t = tg if isinstance(tg, dict) else {}
+        key = (_hashable(t.get("eng_units") or declared), _hashable(t.get("point_type")))
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return declared, None
+    best = max(counts.items(), key=lambda kv: (kv[1], str(kv[0][0] or ""), str(kv[0][1] or "")))
+    return best[0]
+
+
 class PlantIndex:
     def __init__(self) -> None:
         self.templates: List[Template] = []
         self.elements: Dict[int, Element] = {}
         self.points: List[Dict[str, Any]] = []
         self.sites: List[Dict[str, Any]] = []
+        # Peer relations (`asset_links.LinkGraph`), which PremHist's asset model does not hold:
+        # containment is its only edge. Empty when nothing declares a topology, which is the
+        # common case and is not an error.
+        self.links: Any = None
         self.truncated = False
         self.reads = 0
+        # A memo of the unit tally and the standard, which are pure functions of the fields
+        # above. The index is READ-ONLY by contract and shared between concurrent requests, and
+        # this does not weaken that: nothing here changes what the index reports, only how often
+        # it is worked out. Two requests computing it at once get the same answer and the last
+        # assignment wins, so no lock is needed. Keyed by the classifier because callers pass
+        # their own. An index is never mutated after build, so the memo is never invalidated -
+        # anything that DOES start mutating a PlantIndex must clear this as well as copy.
+        self._memo: Dict[Any, Any] = {}
         # Set by build_index: whether this index came from the cache and how old it was when it
         # was handed over. Never silent - a stale index would answer "this plant has no X" about
         # an asset added a minute ago, so the age travels with the index.
@@ -274,6 +442,185 @@ class PlantIndex:
                 out.append((e, a["tag"]))
         return out
 
+    def declared_only_rows(self) -> List[Dict[str, Any]]:
+        """Template attributes nothing binds yet: their DECLARED units are all there is.
+
+        `input_rows` emits a tag attribute only once an element binds it, so a plant that has
+        been modelled but not yet wired contributed NOTHING to its own unit convention - and a
+        plant halfway through commissioning contributed only the half that was wired. Where a
+        tag IS bound, its engineering units are the truth and the declaration is not repeated
+        here, so a disagreement between the two can never make the convention accept both."""
+        out: List[Dict[str, Any]] = []
+        for t in self.templates:
+            for a in t.attrs:
+                an = str(a["name"])
+                if a.get("kind") == "static" or not a.get("units"):
+                    continue
+                if self.bound(t, an):
+                    continue
+                out.append({"name": an, "units": a.get("units"), "point_type": None,
+                            "static": False, "where": t.name, "declared_only": True})
+        return out
+
+    def unit_disagreements(self, classify: Callable[[Any], Optional[str]],
+                           cap: int = 50) -> List[Dict[str, Any]]:
+        """Attributes whose DECLARED units are of a different kind than the tag bound to them.
+
+        PremHist holds both and compares neither. `input_rows` silently takes the tag's, which is
+        the right answer for drafting - the data really is in those units - but it means the
+        asset model can say one thing and the historian another with nothing ever saying so. It
+        matters twice over now: a person reading the model is misled, and the unit convention is
+        learned from the tags, so a tag that correctly matches the DECLARATION on some other
+        asset is the one that gets refused.
+
+        Each: {attribute, template, declared, actual, element, tag}."""
+        out: List[Dict[str, Any]] = []
+        for t in self.templates:
+            for a in t.attrs:
+                if len(out) >= cap:
+                    return out
+                an = str(a["name"])
+                dec = a.get("units")
+                if not dec or a.get("kind") == "static":
+                    continue
+                try:
+                    dc = classify(dec)
+                except Exception:                    # noqa: BLE001
+                    dc = None
+                if not dc:
+                    continue
+                for e, tg in self.bound(t, an):
+                    act = (tg or {}).get("eng_units")
+                    if not act:
+                        continue
+                    try:
+                        ac = classify(act)
+                    except Exception:                # noqa: BLE001
+                        ac = None
+                    if ac and ac != dc:
+                        out.append({"attribute": an, "template": t.name, "declared": str(dec),
+                                    "actual": str(act), "element": e.path or e.name,
+                                    "tag": str((tg or {}).get("name") or "")})
+                        break                        # one report per attribute, not per element
+        return out
+
+    def _unit_tally(self, classify: Callable[[Any], Optional[str]]) -> Dict[str, Dict[str, Any]]:
+        """Every unit each attribute name is actually seen in, across the plant.
+
+        `input_rows` cannot answer this: it reports a template attribute from `bound[0]` only -
+        the FIRST element that binds it - so an attribute read in two units looked like an
+        attribute read in one, and which one depended on element order."""
+        memo = self._memo.get(("unit_tally", classify))
+        if memo is not None:
+            return memo
+        tally: Dict[str, Dict[str, Any]] = {}
+        for t in self.templates:
+            for a in t.attrs:
+                an = str(a["name"])
+                key = name_key(an)
+                if not key:
+                    continue
+                seen: List[Tuple[Any, str, str]] = []
+                bound = self.bound(t, an)
+                if bound:
+                    for e, tg in bound:
+                        u = (tg or {}).get("eng_units")
+                        if u:
+                            seen.append((u, e.path or e.name, str((tg or {}).get("name") or "")))
+                elif a.get("units"):
+                    seen.append((a.get("units"), t.name, ""))
+                if not seen:
+                    continue
+                slot = tally.setdefault(key, {"name": an, "by_class": {}, "total": 0, "rows": []})
+                for u, where, tag in seen:
+                    try:
+                        c = classify(u)
+                    except Exception:                # noqa: BLE001
+                        c = None
+                    if not c:
+                        continue
+                    slot["total"] += 1
+                    b = slot["by_class"].setdefault(c, {"count": 0, "units": {}})
+                    b["count"] += 1
+                    b["units"][str(u)] = b["units"].get(str(u), 0) + 1
+                    slot["rows"].append((c, str(u), where, tag))
+        self._memo[("unit_tally", classify)] = tally
+        return tally
+
+    # How much evidence a standard needs before it is allowed to REFUSE anything. Two assets
+    # agreeing and a third differing is 67% and was enough to enforce, which is far too thin: on
+    # a plant with three level transmitters the odd one out is as likely to be the correct one.
+    # Below this a standard is still REPORTED - it is the plant's own usage - but it refuses
+    # nothing, and every unit in use stays acceptable.
+    MIN_FIRM_TOTAL = 4
+
+    def unit_standard(self, classify: Callable[[Any], Optional[str]],
+                      min_share: float = 0.67) -> Dict[str, Dict[str, Any]]:
+        """The unit each attribute name is SUPPOSED to be in on this plant.
+
+        The convention was descriptive: whatever units were in use. So a plant with nine level
+        transmitters in % and one mis-scaled in m would have accepted both, and the one that was
+        wrong made the other nine unenforceable. A standard is normative - where one unit kind
+        clearly dominates an attribute name, that is the standard and the rest are outliers,
+        which is both a better convention and a plant finding in its own right.
+
+        Deliberately needs no configuration: a standard nobody maintains is worse than none.
+        Where usage is genuinely split - no kind reaching `min_share` - there is NO standard and
+        every unit stays acceptable, because a plant that really does read a quantity two ways
+        must not be told it is wrong.
+
+        Each entry: {name, units, class, count, total, outliers: [{units, where, tag}]}."""
+        out: Dict[str, Dict[str, Any]] = {}
+        for key, slot in self._unit_tally(classify).items():
+            total = slot["total"]
+            if not total:
+                continue
+            best_c, best = max(slot["by_class"].items(), key=lambda kv: kv[1]["count"])
+            if len(slot["by_class"]) > 1 and (best["count"] / float(total)) < min_share:
+                continue                             # genuinely split: no standard to hold to
+            unit = max(best["units"].items(), key=lambda kv: kv[1])[0]
+            outliers = [{"units": u, "where": w, "tag": tg}
+                        for c, u, w, tg in slot["rows"] if c != best_c]
+            share = best["count"] / float(total)
+            out[key] = {"name": slot["name"], "units": unit, "class": best_c,
+                        "count": best["count"], "total": total, "outliers": outliers[:20],
+                        "share": round(share, 3),
+                        # One asset out of two hundred is a plant error worth chasing; one out of
+                        # three is a coin toss. Both used to read the same.
+                        # Thin evidence is only dangerous when it is CONTESTED. Three assets
+                        # that all agree define the standard perfectly well; three where one
+                        # differs is a coin toss over which is the mistake.
+                        "firm": share >= min_share and (total >= self.MIN_FIRM_TOTAL
+                                                        or not outliers)}
+        return out
+
+    def standard_rows(self, classify: Callable[[Any], Optional[str]]) -> List[Dict[str, Any]]:
+        """Convention rows held to the standard: one row per attribute at the unit it is
+        SUPPOSED to be in - and, for an attribute with NO standard, every unit it is seen in, so
+        a plant that genuinely reads a quantity two ways is not told that one of them is wrong."""
+        memo = self._memo.get(("standard_rows", classify))
+        if memo is not None:
+            return [dict(r) for r in memo]           # a copy: callers filter and extend these
+        tally = self._unit_tally(classify)
+        std = self.unit_standard(classify)
+        rows: List[Dict[str, Any]] = []
+        used = set()
+        for key, slot in tally.items():
+            used.add(key)
+            if key in std and std[key].get("firm"):
+                rows.append({"name": slot["name"], "units": std[key]["units"],
+                             "point_type": None, "static": False, "where": "standard"})
+                continue
+            for u in dict.fromkeys(u for _c, u, _w, _t in slot["rows"]):
+                rows.append({"name": slot["name"], "units": u, "point_type": None,
+                             "static": False, "where": "no standard"})
+        for r in list(self.input_rows()) + list(self.declared_only_rows()):
+            if name_key(str(r.get("name") or "")) in used:
+                continue
+            rows.append(r)
+        self._memo[("standard_rows", classify)] = [dict(r) for r in rows]
+        return rows
+
     def tag_owner(self, tag_name: str) -> List[Tuple[Element, str]]:
         k = name_key(tag_name)
         out = []
@@ -297,13 +644,300 @@ class PlantIndex:
                     continue
                 b = self.bound(t, an)
                 if b:
-                    tag = b[0][1]
-                    out.append({"name": an, "units": tag.get("eng_units") or a.get("units"),
-                                "point_type": tag.get("point_type"), "static": False, "where": t.name})
+                    # NOT b[0]. Reporting the first element that binds the attribute made this
+                    # row depend on element ORDER: an attribute read in two units looked like an
+                    # attribute read in one, and which one was an accident of the plant's
+                    # ordering. Every caller inherited that - the convention, the physics checks
+                    # in `_plant_rows`, the point type. Take what MOST bindings say, ties broken
+                    # on the unit text so the answer is the same on every run.
+                    units, ptype = _majority_tag(b, a.get("units"))
+                    out.append({"name": an, "units": units, "point_type": ptype,
+                                "static": False, "where": t.name})
         for p in self.points:
             out.append({"name": str(p.get("name")), "units": p.get("eng_units"), "point_type": p.get("point_type"),
                         "static": False, "where": "tag", "description": p.get("description")})
         return out
+
+
+
+# ── which guard said this ─────────────────────────────────────────────
+#
+# Every guard in this package writes a sentence into `notes` and that is the end of it. Nothing
+# can count how often a rule fires, which means nobody knows which guards earn their place and
+# which are noise - and the only honest way to find a false positive is in the field, not in a
+# fixture I wrote. So each note carries the id of the rule that produced it.
+#
+# `Note` IS a str: it passes `in`, dedupe, `json.dumps` and every existing consumer unchanged,
+# which is why the engines' note lists did not have to change shape. The id survives only
+# in-process - a note read back from a log is an ordinary string - so the id is recorded onto
+# the log line at the point the answer is assembled, while the objects are still in hand.
+RULES: Dict[str, str] = {
+    "threshold.unstated": "a limit the person did not state (calc body or chart)",
+    "threshold.rule_band": "a display colour band whose threshold the person did not state",
+    "state.absent": "a calc comparing against a state the tag never reports",
+    "state.rule": "a display colour rule keyed on a state the tag never reports",
+    "quantity.unrelated": "a request whose quantities this plant cannot relate (a temperature asked for in m3/h)",
+    "convention.unit": "a binding in a unit this plant does not read that quantity in",
+    "preference.name": "an attribute the plant names better for this quantity",
+    "scope.collision": "a name several assets carry",
+    "request.unused": "a word of the request the drafted display does not cover at all",
+    "binding.no_match": "a binding that matched nothing on this plant",
+    "scope.redrafted": "an accepted scope whose re-draft differs from the draft reviewed",
+    "dataset.ambiguous": "a tag name that more than one dataset holds, named without one",
+    "dataset.unknown": "a tag reference naming a dataset that does not hold it",
+    "limits.sqc": "SQC chart limits that were not stated",
+    "plant.truncated": "the plant is larger than one draft reads",
+    "evidence.duplicate": "a draft that matches a calc this plant already has",
+    "evidence.no_history": "a historian with no recorded history to check a draft against",
+    "evidence.quiet_asset": "an asset nothing has been raised about in the window",
+    "data.idle": "a dry run that ran cleanly and produced nothing",
+}
+
+
+# What a rule DOES about what it found, as against what it says. The display engine used to
+# note almost everything, which made "note" the default by accident rather than by decision -
+# and a note is the wrong answer for a part of a draft that can never work. A colour rule keyed
+# on a state its tag does not report is not a doubt to raise with the person: that lamp cannot
+# light, whatever anybody decides, and leaving it in is worse than having no rule at all because
+# the operator believes a condition is covered.
+#
+#   note    the draft is usable; something is worth checking before it is saved
+#   repair  a PART of the draft can never work: remove that part and say so
+#   refuse  the draft as a whole is not usable; ask rather than guess
+#
+# Every registered rule declares its rung, and the suite checks that none is missing - which is
+# the only thing stopping "note" from quietly becoming the default again.
+ACTIONS: Dict[str, str] = {
+    "threshold.unstated": "refuse",      # calc: asks for the number instead of inventing one
+    "threshold.rule_band": "repair",     # display: the colour band is dropped
+    "state.rule": "repair",              # display: the lamp can never light, so the rule goes
+    "state.absent": "note",              # calc: the body is the person's, and it still runs
+              # display: the lamp can never light, so the rule goes
+    "quantity.unrelated": "refuse",      # the request combines quantities no calculation can relate
+    "convention.unit": "note",
+    "preference.name": "note",
+    # A refusal carries no note - there is no draft to attach one to - so these two are
+    # registered for the ladder's sake and never appear in the guard counts. The suite allows
+    # that for "refuse" and for nothing else, which is what caught `scope.wide` describing a
+    # rule that was never written.
+    "scope.collision": "refuse",
+    "request.unused": "note",            # the draft is usable; the person must know what it leaves out
+    "binding.no_match": "note",
+    "scope.redrafted": "note",      # the person must see that it is not what they read
+    "dataset.ambiguous": "refuse",   # two datasets, different units: guessing is the bug
+    "dataset.unknown": "refuse",
+    "limits.sqc": "repair",              # the limits are dropped, the chart is kept
+    "plant.truncated": "note",
+    "evidence.duplicate": "note",
+    "evidence.no_history": "note",
+    "evidence.quiet_asset": "note",
+    "data.idle": "note",
+}
+
+
+class Note(str):
+    """A note that knows which rule wrote it. Everywhere else it is just a string."""
+
+    __slots__ = ("rule",)
+
+    def __new__(cls, text: Any, rule: str) -> "Note":
+        s = super().__new__(cls, text)
+        s.rule = rule
+        return s
+
+
+def note(rule: str, text: Any) -> "Note":
+    """Make a tagged note. The rule must be registered, so a typo cannot invent a statistic."""
+    if rule not in RULES:
+        raise KeyError(f"unregistered note rule {rule!r}; add it to calc_scope.RULES")
+    return Note(text, rule)
+
+
+def rules_fired(notes: Any) -> List[str]:
+    """The rule ids behind a list of notes, in order, deduplicated. Untagged notes are ignored -
+    a note nothing claims is a note no statistic should count."""
+    out: List[str] = []
+    for n in notes or []:
+        r = getattr(n, "rule", None)
+        if isinstance(r, str) and r and r not in out:
+            out.append(r)
+    return out
+
+
+def rule_notes(notes: Any, cap: int = 400) -> Dict[str, str]:
+    """rule id -> WHAT THAT RULE ACTUALLY SAID, for the log.
+
+    The id lives on the note OBJECT, and a log line holds plain strings - so `rules` and `notes`
+    reach disk as two lists with the mapping between them thrown away. For a request with one
+    note that is harmless. For a rule with more than one thing it can say, it loses the only part
+    that matters.
+
+    `evidence.no_history` is the case that showed it. The rule has two branches which mean
+    opposite things - "this plant has no frame calc" and "this historian has stopped recording" -
+    and the log recorded, 44 times, that the rule had fired. Which of the two was never written
+    down, so the only way to ask was to grep the logs for a sentence fragment, and the first two
+    attempts at that were both wrong about their own arithmetic.
+
+    First id wins where a rule speaks twice in one request: this answers "what did it say", not
+    "how many times".  Never raises; a log line must not be the reason a draft fails."""
+    out: Dict[str, str] = {}
+    try:
+        for n in notes or []:
+            r = getattr(n, "rule", None)
+            if isinstance(r, str) and r and r not in out:
+                t = str(n).strip()
+                if t:
+                    out[r] = t[:cap]
+    except Exception:                                # noqa: BLE001
+        return out
+    return out
+
+
+def plant_conventions(index: Any, classify: Any, min_override: int = 2,
+                      cap: int = 60) -> List[Dict[str, Any]]:
+    """What this plant reads each QUANTITY in - the question the guards actually ask.
+
+    `unit_standard` answers it for an attribute NAME. The guards ask about a word: what is a
+    "head" here, a "level", a "flow". Nothing reported that, although it decides whether a
+    binding is accepted, questioned, or allowed to overrule the static vocabulary outright.
+
+    The candidate words are the plant's OWN - every stem appearing in an attribute name - minus
+    the ones that name an asset, because on a plant of pumps "pump" appears in every attribute
+    and would be reported as a quantity read in whatever those pumps measure. Lives here, rather
+    than in the selftest route that reports it, so that the suite can run the same code the
+    route does instead of a copy of it that drifts."""
+    from . import thresholds as _thr
+    if index is None:
+        return []
+    try:
+        rows = list(index.standard_rows(classify)) or list(index.input_rows())
+    except Exception:                                # noqa: BLE001
+        return []
+    asset_words: set = set()
+    try:
+        for t in (index.templates or []):
+            asset_words |= {w for w in stems(str(getattr(t, "name", "") or "")) if len(w) > 2}
+        for e in list((index.elements or {}).values())[:_thr.MAX_SITE_ROWS]:
+            asset_words |= {w for w in stems(str(getattr(e, "name", "") or "")) if len(w) > 2}
+    except Exception:                                # noqa: BLE001
+        pass
+    seen: Dict[str, int] = {}
+    for r in rows[:_thr.MAX_SITE_ROWS]:
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        for w in stems(str(r["name"])):
+            if len(w) > 2 and w not in asset_words:
+                seen[w] = seen.get(w, 0) + 1
+    conv: List[Dict[str, Any]] = []
+    for word in sorted(seen, key=lambda w: (-seen[w], w))[:cap]:
+        classes, units, support = _thr.site_support(rows, word, classify)
+        if support < 2 or not units:
+            continue
+        unanimous = len(classes) == 1
+        conv.append({"quantity": word, "units": units[:4], "support": support,
+                     "classes": sorted(classes), "unanimous": unanimous,
+                     # The same three conditions `_missing_needs` applies before letting the
+                     # plant overrule the vocabulary, reported rather than restated.
+                     "can_override": bool(unanimous and support >= min_override)})
+    conv.sort(key=lambda c: (-c["support"], c["quantity"]))
+    return conv
+
+
+def names_quantity(name: Any, quantity: Any) -> bool:
+    """Whether an attribute's NAME carries the quantity's own word.
+
+    Lifted out of `better_named`, which has always made this test as its first move, because the
+    dimension guard now needs the same question: an attribute the plant literally named Head is
+    the strongest endorsement there is that it holds a head, whatever unit it is read in."""
+    want = {w for w in stems(str(quantity or "")) if len(w) > 2}
+    if not want or not str(name or "").strip():
+        return False
+    return bool(want & set(_name_tokens(str(name))))
+
+
+def better_named(rows: Iterable[Dict[str, Any]], quantity: str, bound: str,
+                 cap: int = 3) -> List[str]:
+    """Attributes of this plant whose NAME carries the quantity's word, when the thing actually
+    bound does not.
+
+    Units cannot separate a hardness from a salinity: ppm is ppm whichever it measures, so one
+    `concentration` class covers both and a hardness read off an Outlet Salinity tag passes
+    every unit check there is. The plant's own names can separate them. Empty when the binding
+    already carries the word, or when the plant has nothing better to offer - both of which are
+    the common case, and neither is worth a word."""
+    want = {w for w in stems(str(quantity or "")) if len(w) > 2}
+    if not want or not str(bound or "").strip():
+        return []
+    if names_quantity(bound, quantity):
+        return []                                    # the binding carries the word itself
+    out: List[str] = []
+    for r in rows or []:
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        nm = str(r["name"])
+        if name_key(nm) == name_key(bound) or nm in out:
+            continue
+        if want & set(_name_tokens(nm)):
+            out.append(nm)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def state_verdict(states: Any, wanted: Any) -> Optional[Tuple[str, Any]]:
+    """Whether a tag can ever report the state something asks for.
+
+    None when it can. ("case", exact) when only the spelling differs - worth naming rather than
+    silently correcting, because if PremHist compares exactly then the difference is the bug.
+    ("absent", [names]) when the tag reports states and this is not one: a rule or a calc keyed
+    on it can never match, which is worse than having none, since it reads as covered.
+    ("none", []) when the tag reports no states at all - a numeric tag, usually.
+
+    Here rather than in either engine because both ask it. The display's colour rules had this
+    check and the calc engine did not, which is the same split that hid the threshold rule, the
+    convention and the standard in turn."""
+    w = str(wanted or "").strip()
+    if not w:
+        return None
+    have = [str(v) for v in states.values()] if isinstance(states, dict) and states else []
+    if not have:
+        return ("none", [])
+    if w in have:
+        return None
+    same = [h for h in have if h.casefold() == w.casefold()]
+    if same:
+        return ("case", same[0])
+    return ("absent", have)
+
+
+def state_note(tag_name: str, wanted: str, verdict: Tuple[str, Any],
+               point_type: str = "", resolved: bool = False) -> Optional[str]:
+    """One sentence for a state nothing can report. Shared so both engines say the same thing.
+
+    `resolved` says whether the caller actually READ the tag's point, as against failing to find
+    it. Both used to arrive here as "no states" and both were answered with silence, because a
+    digital tag that merely could not be looked up must not be accused of reporting nothing. The
+    cost of conflating them was the case this check exists for: a digital tag with no state set
+    configured, where a colour rule or a body comparison keyed on ANY state can never match, and
+    nothing said so. A caller that cannot tell leaves `resolved` alone and gets the old silence.
+    """
+    kind, info = verdict
+    if kind == "case":
+        return f"{tag_name} reports that state as '{info}', not '{wanted}'"
+    if kind == "none":
+        pt = (point_type or "").strip().lower()
+        if pt and pt != "digital":
+            return (f"{tag_name} is a {pt} tag and reports no states, so '{wanted}' can never "
+                    f"match")
+        if resolved:
+            return (f"{tag_name} is a {pt or 'digital'} tag with no state set configured, so "
+                    f"'{wanted}' can never match - check its state set in PremHist")
+        return None
+    shown = ", ".join(f"'{h}'" for h in list(info)[:6])
+    more = "" if len(info) <= 6 else f" and {len(info) - 6} more"
+    return (f"{tag_name} reports {shown}{more}; '{wanted}' is not one of them, so that can "
+            f"never match")
+
 
 
 # ── the index cache ───────────────────────────────────────────────────
@@ -322,12 +956,34 @@ _INDEX_CACHE_MAX = 4        # distinct (historian, user, cap) combinations kept
 
 
 class _IndexEntry:
-    __slots__ = ("index", "built_at", "lock")
+    __slots__ = ("index", "built_at", "lock", "catalog_version")
 
     def __init__(self) -> None:
         self.index: Optional[PlantIndex] = None
         self.built_at = 0.0
         self.lock = asyncio.Lock()
+        # The asset catalog version this index was built from, when the ground could say.
+        # None = unknown, and the TTL decides as it did before.
+        self.catalog_version: Any = None
+
+
+async def _catalog_version(ground: Any) -> Any:
+    """The asset catalog's version counter, or None when this ground cannot say.
+
+    One GET. Guarded in every direction: a ground without the method (an older install, a
+    duck-typed test double), an unreachable historian, or a reply without a version all answer
+    None, and None simply means "fall back to the TTL"."""
+    fn = getattr(ground, "catalog", None)
+    if not callable(fn):
+        return None
+    try:
+        got = await _g(fn)
+    except Exception:                                    # noqa: BLE001 - never fatal
+        return None
+    if not isinstance(got, dict):
+        return None
+    v = got.get("version")
+    return v if v is not None else None
 
 
 _INDEX_CACHE: Dict[Tuple[str, str, int], _IndexEntry] = {}
@@ -379,10 +1035,46 @@ def index_cache_stats() -> Dict[str, Any]:
         "hits": _INDEX_HITS[0], "misses": _INDEX_HITS[1],
         "ages_s": sorted(round(now - e.built_at, 1) for e in _INDEX_CACHE.values()
                          if e.index is not None),
+        # Which catalog versions are held, so /health can show that the cache is keyed on the
+        # plant rather than on the clock. `null` means the ground could not report one and the
+        # TTL is deciding, which is worth being able to see.
+        "catalog_versions": [e.catalog_version for e in _INDEX_CACHE.values()
+                             if e.index is not None],
+        "keyed_on": ("catalog version" if any(e.catalog_version is not None
+                                              for e in _INDEX_CACHE.values() if e.index is not None)
+                     else "ttl"),
     }
 
 
-async def build_index(ground: Any, *, max_elements: int = MAX_INDEX_ELEMENTS,
+
+def peek_index(ground: Any, *, max_elements: Optional[int] = None) -> Optional[PlantIndex]:
+    """The plant index ONLY when it is already cached and still fresh. Never builds, never reads.
+
+    The display engine deliberately does not pay for an index: a topology most plants do not
+    declare is not worth ~52 round trips on every display request. But when something in the same
+    request has already built one, reading it costs nothing - and a plant's unit convention is
+    far better learned from the whole plant than from the handful of elements one display happens
+    to ground. So: take it if it is there, and go without if it is not."""
+    try:
+        ttl = index_ttl_s()
+        if ttl <= 0:
+            return None
+        if max_elements is None:
+            max_elements = index_max_elements()
+        key = _index_key(ground, max_elements)
+        if key is None:
+            return None
+        entry = _INDEX_CACHE.get(key)
+        if entry is None or entry.index is None:
+            return None
+        if (time.monotonic() - entry.built_at) > ttl:
+            return None
+        return entry.index
+    except Exception:                                # noqa: BLE001
+        return None
+
+
+async def build_index(ground: Any, *, max_elements: Optional[int] = None,
                       use_cache: bool = True) -> Optional[PlantIndex]:
     """The plant index, or None when `ground` cannot list templates (or a read fails).
 
@@ -390,7 +1082,13 @@ async def build_index(ground: Any, *, max_elements: int = MAX_INDEX_ELEMENTS,
     key waits for the one build rather than starting a second: two Describe requests arriving
     together used to cost twice the round trips. `use_cache=False` always rebuilds.
 
-    A failed build is never cached, so one unreachable moment does not poison the next minute."""
+    A failed build is never cached, so one unreachable moment does not poison the next minute.
+
+    `max_elements` defaults to `index_max_elements()`, read here rather than baked into the
+    signature so `ORCH_PLANT_INDEX_MAX` takes effect without a restart - and so the cache key
+    carries the cap actually used, never a stale default."""
+    if max_elements is None:
+        max_elements = index_max_elements()
     ttl = index_ttl_s()
     key = _index_key(ground, max_elements) if use_cache else None
     if ttl <= 0 or key is None:
@@ -408,9 +1106,26 @@ async def build_index(ground: Any, *, max_elements: int = MAX_INDEX_ELEMENTS,
 
     async with entry.lock:
         now = time.monotonic()
-        if entry.index is not None and (now - entry.built_at) < ttl:
-            _INDEX_HITS[0] += 1
-            return _handover(entry.index, True, round(now - entry.built_at, 1))
+        # Read the version ONCE per call, and before any build. Prefer it over the clock: one GET
+        # answers "has this plant changed" exactly, where a timer answers it wrongly in both
+        # directions - an untouched plant was rebuilt every 60 s at ~52 round trips, and a plant
+        # edited a second ago kept serving a stale index for the rest of the minute. The TTL stays
+        # as the fallback for a ground that cannot report a version, and as a ceiling.
+        #
+        # BEFORE the build, deliberately: if the catalog changes while the index is being read,
+        # the version recorded is the older one, so the next request sees a mismatch and rebuilds.
+        # Reading it afterwards would stamp a half-old index as current.
+        version = await _catalog_version(ground)
+        if entry.index is not None:
+            age = round(now - entry.built_at, 1)
+            if version is not None and entry.catalog_version is not None:
+                if version == entry.catalog_version:
+                    _INDEX_HITS[0] += 1
+                    return _handover(entry.index, True, age)
+                # The plant changed: rebuild now, whatever the age.
+            elif (now - entry.built_at) < ttl:
+                _INDEX_HITS[0] += 1
+                return _handover(entry.index, True, age)
         _INDEX_HITS[1] += 1
         idx = await _build_index_uncached(ground, max_elements=max_elements)
         if idx is None:
@@ -422,6 +1137,7 @@ async def build_index(ground: Any, *, max_elements: int = MAX_INDEX_ELEMENTS,
             return None
         entry.index = idx
         entry.built_at = time.monotonic()
+        entry.catalog_version = version
         return _handover(idx, False, 0.0)
 
 
@@ -438,6 +1154,36 @@ def _handover(idx: PlantIndex, from_cache: bool, age_s: float) -> PlantIndex:
     return out
 
 
+async def _read_elements(ground: Any, ids: Sequence[int]) -> List[Tuple[int, Any]]:
+    """`[(id, element)]` for `ids`, read a batch at a time instead of one after another.
+
+    This is what makes a large index cap usable. The reads were strictly serial - one `await` per
+    element - so a 300-element plant cost 300 sequential round trips and a 2,000-element one was
+    simply not worth attempting. They are independent GETs against a loopback historian, so
+    running `index_readers()` of them at once turns that wait into a fraction of itself.
+
+    Order is preserved, a read that fails yields `None` for that id rather than losing the batch,
+    and the concurrency is bounded: the client is synchronous urllib on a thread each, and an
+    unbounded fan-out would open a thread per element."""
+    out: List[Tuple[int, Any]] = []
+    if not ids:
+        return out
+    fn = getattr(ground, "element", None)
+    if not callable(fn):
+        return out
+    width = max(1, index_readers())
+
+    async def one(eid: int) -> Tuple[int, Any]:
+        try:
+            return eid, await _g(fn, int(eid))
+        except Exception:
+            return eid, None
+
+    for i in range(0, len(ids), width):
+        out.extend(await asyncio.gather(*(one(e) for e in ids[i:i + width])))
+    return out
+
+
 async def _build_index_uncached(ground: Any, *, max_elements: int = MAX_INDEX_ELEMENTS) -> Optional[PlantIndex]:
     """The reads themselves. build_index is the cached door in front of this."""
     tf = getattr(ground, "templates", None)
@@ -451,6 +1197,9 @@ async def _build_index_uncached(ground: Any, *, max_elements: int = MAX_INDEX_EL
                 idx.templates.append(Template(d))
         budget = max_elements
         parents: set = set()
+        # Which template each element belongs to, decided before any element is read, so the
+        # reads themselves can run in parallel without losing that association.
+        want: Dict[int, Template] = {}
         for t in idx.templates:
             # Stop here too, not only in the inner loop: the inner `break` left this loop running,
             # so every remaining template still cost one template_elements GET for nothing.
@@ -462,24 +1211,31 @@ async def _build_index_uncached(ground: Any, *, max_elements: int = MAX_INDEX_EL
                 if budget <= 0:
                     idx.truncated = True
                     break
-                el = await _g(ground.element, int(eid))
-                idx.reads += 1
+                try:
+                    i = int(eid)
+                except (TypeError, ValueError):
+                    continue
+                if i in want:          # an element on two templates is still one read
+                    continue
+                want[i] = t
                 budget -= 1
-                if isinstance(el, dict) and isinstance(el.get("id"), int):
-                    e = Element(el)
-                    if e.template is None:
-                        e.template = t.id
-                        e.template_name = t.name
-                    idx.elements[e.id] = e
-                    t.elements.append(e.id)
-                    if e.parent is not None:
-                        parents.add(e.parent)
-        for pid in sorted(parents):
-            if pid in idx.elements or budget <= 0:
-                continue
-            el = await _g(ground.element, pid)
+        for eid, el in await _read_elements(ground, list(want)):
             idx.reads += 1
-            budget -= 1
+            if not isinstance(el, dict) or not isinstance(el.get("id"), int):
+                continue
+            t = want.get(eid)
+            e = Element(el)
+            if e.template is None and t is not None:
+                e.template = t.id
+                e.template_name = t.name
+            idx.elements[e.id] = e
+            if t is not None:
+                t.elements.append(e.id)
+            if e.parent is not None:
+                parents.add(e.parent)
+        missing = [p for p in sorted(parents) if p not in idx.elements][:max(0, budget)]
+        for pid, el in await _read_elements(ground, missing):
+            idx.reads += 1
             if isinstance(el, dict) and isinstance(el.get("id"), int):
                 idx.elements[pid] = Element(el)
         sp = getattr(ground, "search_points", None)
@@ -494,9 +1250,80 @@ async def _build_index_uncached(ground: Any, *, max_elements: int = MAX_INDEX_EL
                 idx.sites = [s for s in (await _g(sf) or {}).get("sites") or [] if isinstance(s, dict)]
             except Exception:
                 idx.sites = []
+        idx.links = await _build_links(idx)
     except Exception:
         return None
     return idx
+
+
+async def _build_links(idx: PlantIndex) -> Any:
+    """The plant's peer relations, from the element attributes just read plus any declared file.
+
+    Best effort and never fatal: a plant with no topology is the common case, and a broken
+    `connections.json` must not cost the index. The file read is offloaded like every other read
+    so the event loop is not blocked by it."""
+    try:
+        from . import asset_links as _al
+    except Exception:
+        return None
+    try:
+        path = await _g(_al.declared_path, _describe_dir())
+        rows, err = await _g(_al.load_declared, path)
+        return _al.build(idx.elements, rows, err)
+    except Exception:
+        try:
+            return _al.build(idx.elements)        # the attributes alone still carry a topology
+        except Exception:
+            return None
+
+
+def _describe_dir() -> Optional[str]:
+    """The `describe/` directory this package sits in — where a `connections.json` would live."""
+    try:
+        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        return None
+
+
+def link_focus(idx: Optional[PlantIndex], seeds: Iterable[Any], request: Any = "") -> List[Any]:
+    """`seeds` widened by whatever the request asks about topology ("what feeds Tank 2" → the
+    tank plus its inlets). Returns the seeds unchanged when the request asks nothing."""
+    try:
+        from . import asset_links as _al
+        return _al.expand_focus(getattr(idx, "links", None) if idx is not None else None,
+                                seeds, request)
+    except Exception:
+        return [s for s in seeds or ()]
+
+
+def link_lines(idx: Optional[PlantIndex], focus: Optional[Iterable[Any]] = None,
+               max_lines: Optional[int] = None) -> List[str]:
+    """The CONNECTIONS block for a prompt, or `[]` when the plant declares no topology.
+
+    `focus` is the element ids the request is about; the edges touching them come first and the
+    rest are counted. Both engines ground through this, so a plant's topology reads identically
+    in a calc prompt and a display prompt."""
+    try:
+        from . import asset_links as _al
+    except Exception:
+        return []
+    g = getattr(idx, "links", None) if idx is not None else None
+    if g is None:
+        return []
+    kw = {} if max_lines is None else {"max_lines": max_lines}
+    try:
+        return _al.lines(g, getattr(idx, "elements", {}) or {}, focus, **kw)
+    except Exception:
+        return []
+
+
+def links_summary(idx: Optional[PlantIndex]) -> Dict[str, Any]:
+    """What /health and the selftest report about the topology."""
+    try:
+        from . import asset_links as _al
+        return _al.summary(getattr(idx, "links", None) if idx is not None else None)
+    except Exception:
+        return {"links": 0, "sources": [], "unresolved": 0, "truncated": False}
 
 
 # ── asset context for specific tags ───────────────────────────────────
@@ -530,14 +1357,20 @@ def _names(text: str, name: str) -> bool:
     return any(w.casefold() in raw for w in _distinct_tokens(name))
 
 
-def asset_map_lines(idx: Optional[PlantIndex], request: str, *, max_lines: int = MAX_ASSET_LINES,
+def asset_map_lines(idx: Optional[PlantIndex], request: str, *, max_lines: Optional[int] = None,
                     max_entries: int = MAX_ASSET_ENTRIES,
                     relevant_only: bool = False) -> Tuple[List[str], int, int]:
     """The compact asset map for a points-scope prompt → (lines, entries shown, entries in all).
     Lines whose template / attribute the request names come first; inside a line, the entries
     the request names are always shown, then the first ones up to `max_entries`. A larger store
     is summarized (R251): at most `max_lines` lines, and with `relevant_only` only the lines the
-    request's words name — the rest is one "… and N more" line, never silent."""
+    request's words name — the rest is one "… and N more" line, never silent.
+
+    `max_lines` defaults to `asset_map_lines_cap()` (env `ORCH_ASSET_MAP_LINES`); the caller that
+    shrinks the prompt to fit a budget still passes its own, so the setting raises the ceiling
+    without taking that away."""
+    if max_lines is None:
+        max_lines = asset_map_lines_cap()
     if idx is None:
         return [], 0, 0
     groups: List[Tuple[int, str, List[str], int]] = []
@@ -633,7 +1466,7 @@ class Subject:
 
 def _template_point_type(idx: PlantIndex, t: Template, attr: str) -> Optional[str]:
     b = idx.bound(t, attr)
-    return b[0][1].get("point_type") if b else None
+    return _majority_tag(b, None)[1] if b else None
 
 
 def subjects(idx: PlantIndex, request: str) -> List[Subject]:
@@ -676,6 +1509,23 @@ def named_elements(idx: PlantIndex, request: str) -> List[Element]:
         if d and any(w in raw for w in d):
             out.append(e)
     return out
+
+
+MAX_NAME_CHOICES = 6
+
+
+def collided_token(els: Sequence[Element], request: str) -> Optional[str]:
+    """The identifying token the request used that MORE THAN ONE of these elements carries -
+    "PS-100" when two trains both name their station that. None when they collided on nothing
+    in common (different tokens of the same request each hitting one element)."""
+    raw = {w.casefold() for w in tokens(request)}
+    counts: Dict[str, int] = {}
+    for e in els:
+        for w in _distinct_tokens(e.name):
+            if w.casefold() in raw:
+                counts[w] = counts.get(w, 0) + 1
+    hits = [w for w, n in counts.items() if n > 1]
+    return sorted(hits, key=lambda w: (-counts[w], w))[0] if hits else None
 
 
 def named_tags(idx: PlantIndex, request: str) -> List[str]:
@@ -831,7 +1681,15 @@ def label_of(idx: Optional[PlantIndex], scope: Optional[Dict[str, Any]],
         if t is None:
             return f"template {k[1]}"
         n = len(t.elements)
-        return f"each {t.name} ({n} {_plural_last(t.name) if n != 1 else t.name.split()[-1].lower()})"
+        # A template's name is whatever the historian returned. `t.name.split()[-1]` raises on a
+        # blank name and `.split` raises on a number or a dict, and either took down the draft -
+        # served, until r47, as an ordinary "I could not draft that". Found once the grounding
+        # preview stopped caching an index built from different data than the one being drafted
+        # against, which had been hiding it.
+        nm = t.name if isinstance(t.name, str) and t.name.strip() else ""
+        if not nm:
+            return f"each template {k[1]} ({n})"
+        return f"each {nm} ({n} {_plural_last(nm) if n != 1 else nm.split()[-1].lower()})"
     e = idx.elements.get(k[1])
     if e is None:
         return f"element {k[1]}"
@@ -896,6 +1754,24 @@ def plan_scope(request: str, scope: Optional[Dict[str, Any]], idx: Optional[Plan
         if cur == ("element", e.id):
             return Plan()
         return Plan("propose", proposal=_choice(idx, target, f"the request names {e.name}"))
+    if len(els) > 1:
+        # R241: an identifying tag that SEVERAL assets carry is a question, not a plant-wide
+        # calc. Two mirrored trains both naming their station PS-100 is ordinary plant practice,
+        # and this branch did not exist - so step 1 fell through to the template logic and "the
+        # flow deviation of PS-100" came back as a proposal for "each Pump Station (2 stations)",
+        # with nothing said about the collision. A specific reference must not widen in silence.
+        if cur is not None and cur[0] == "element" and any(e.id == cur[1] for e in els):
+            return Plan()                            # already on one of them: nothing to ask
+        shown = sorted(els, key=lambda e: (str(e.path or e.name or ""), e.id))[:MAX_NAME_CHOICES]
+        tok = collided_token(els, request)
+        why = (f"the request names {tok}, which {len(els)} assets carry" if tok
+               else f"the request names {len(els)} assets")
+        note = None
+        if len(els) > len(shown):
+            note = (f"{len(els)} assets carry that name; the first {len(shown)} are offered - "
+                    f"name a path to pick another")
+        return Plan("choose", choices=[_choice(idx, {"element": e.id}, why) for e in shown],
+                    note=note)
     # 2. A tag named literally ("TI-401"): specific tags fit, or the one element it is bound on.
     tags = named_tags(idx, request)
     if tags and not els:

@@ -160,6 +160,153 @@ Use **Start menu > PremHist QA > Uninstall PremHist QA**, or run `Setup.cmd -Uni
 package. It stops PremHist, removes the shortcuts and asks before deleting your data. Type `YES` to
 delete the data; press Enter to keep it.
 
+## 8a. Asset connections, and the data check on a draft
+
+Two things Describe can now use that PremHist's own model does not give it. Both are off-by-default
+in the sense that matters: with nothing configured, nothing changes.
+
+### What joins what
+
+PremHist's asset model holds **containment only** — an element has a parent, and that is the only
+edge. So the engine could not know whether the pipe it was drawing exists, and "what feeds Tank 2"
+had no answer: a tank's inlets are its siblings, not its children.
+
+Describe now reads peer relations from two places, merging and de-duplicating both:
+
+1. **An attribute that names another element.** Give the Pump template an attribute such as
+   `Discharges To`, `Fed By`, `Upstream`, `Outlet` or `Connected To`, and set its value on an
+   element to the other asset's **full path** (`/PremPlant/Pump Station/Tank T-2`) or its name.
+   PremHist already stores this; nothing read it before. An attribute carrying **units**, or one
+   bound to a **tag**, is a measurement and is never read as a reference — so `Feed Rate` and
+   `Discharge Pressure` are left alone.
+2. **A declared file**, for a plant that does not model topology in attributes at all. Put a
+   `connections.json` beside `describe\`, or point `ORCH_ASSET_LINKS` at one:
+
+   ```json
+   {"links": [{"from": "/PremPlant/Pump Station/Pump P-501",
+               "to":   "/PremPlant/Pump Station/Tank T-2",
+               "rel":  "feeds", "label": "process"}]}
+   ```
+
+   `rel` may be left out (it defaults to `feeds`); `connected to` makes a symmetric link.
+
+What this changes: both prompts gain a `CONNECTIONS` block, and a drafted pipe between two assets
+the plant records as **not** joined gets a note — a note, never a refusal, since a request may
+legitimately draw a line the asset model does not hold. The note is only raised when **both** ends
+already appear in the topology: an asset with no connections modelled says nothing by their absence.
+
+**Asking about function, not structure.** A request that asks which way things flow — "the total
+flow into T-2", "what feeds the header", "everything downstream of P-501", "draw the feed system
+for Tank 2" — now walks the graph. For calcs that means the inlets appear in the prompt; for
+displays it also **grounds the connected assets the request never named**, reading at most 12 of
+them, so a feed system can be drawn without listing every pump by hand. A request that asks
+nothing about topology does none of this and costs nothing.
+
+Words that name equipment (`header`, `train`, `loop`, `circuit`) deliberately do **not** trigger
+it: "the header pressure" is a measurement, not a question about what joins what.
+
+A reference that resolves to nothing, or to two assets at once, is **reported** — in the selftest's
+`connections` step and its warnings. A path typo is a visible fault, not a silently missing edge.
+
+### What the data says about a draft
+
+`POST /api/v1/calcs/validate` judges the **document**: functions, units, windows. It cannot see a
+stored sample, so a calc can validate cleanly and still duplicate one of your 180 existing calcs,
+or sit on an asset that has raised nothing in a month. After a draft validates, Describe now adds
+an `evidence` block and folds its findings into the draft's notes:
+
+- **Duplicates** — a calc of the same name, or one writing the same output on the same scope.
+  **Displays get the same check**: `GET /api/v1/displays` is asked twice, once with
+  `archived=true`, because an archived display still collides on name and PremHist would refuse
+  the save. (The calc list is asked for archived too, and tolerates a historian that does not
+  support the flag.)
+- **History** (`GET /api/v1/frames`, shipped since the first release and never called by anything)
+  — what this calc, or this equipment, has actually produced in the last 7 days. A zero is only
+  reported when the historian records frames somewhere, so "nothing on this asset" means something.
+- **A dry run** — the draft itself over stored history. **Off by default**, because
+  `POST /api/v1/calcs/dry_run` is the one call that is not read-only: PremHist keeps the run's id so
+  `approve` can quote it. Set `ORCH_CALC_DRY_RUN=1` to allow it. Until you do, the client *refuses*
+  it in the transport, so read-only is enforced rather than assumed.
+
+Nothing here can fail a draft, change a document, or raise an alert. It is bounded to seven round
+trips inside six seconds, and whatever it could not read it says so instead of guessing.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ORCH_ASSET_LINKS` | unset | path to a declared `connections.json` |
+| `ORCH_CALC_EVIDENCE` | on | set `0` to skip the whole data check |
+| `ORCH_CALC_EVIDENCE_WINDOW` | `-7d` | how far back history is read |
+| `ORCH_CALC_EVIDENCE_BUDGET_S` | `6` | wall-clock ceiling for the pass |
+| `ORCH_CALC_DRY_RUN` | off | allow the dry run (the one non-read-only call) |
+
+`GET /api/v1/health` shows what is configured, under `features`; `POST /api/describe/selftest`
+shows the counts, under the `connections` and `evidence` steps.
+
+Findings now also go into the outcome log as counts, so `tools\describe-report.py` can answer
+*how many drafts in this pass duplicated a calc that already existed* — which the notes could
+describe but nothing could count.
+
+## 8b. How much of a large plant Describe sees
+
+Two different limits, and they are worth telling apart. One decides what the engine **knows**; the
+others decide what the prompt **shows**. Only the second kind costs tokens.
+
+| Setting | Default | Was | What it limits |
+| --- | --- | --- | --- |
+| `ORCH_PLANT_INDEX_MAX` | 2000 | 300 | elements read into the plant index |
+| `ORCH_PLANT_INDEX_READERS` | 8 | 1 (serial) | element reads in flight at once |
+| `ORCH_DISPLAY_MAX_ELEMENTS` | 80 | 40 | elements the display prompt lists |
+| `ORCH_DISPLAY_MAX_TAGS` | 80 | 80 | tags the display prompt lists |
+| `ORCH_DISPLAY_MAX_IMAGES` | 40 | 40 | library image names shown |
+| `ORCH_ASSET_MAP_LINES` | 40 | 40 | lines in the calc asset map |
+| `ORCH_CONNECTION_LINES` | 30 | 30 | connections listed in either prompt |
+
+The index cap went from 300 to 2000 because the reads are no longer serial. They were one
+`await` per element, so a 300-element plant cost 300 sequential round trips and 2000 was not
+worth attempting; they now run `ORCH_PLANT_INDEX_READERS` at a time, which measured **4–5× faster**
+on a 600-element plant. Combined with the version-keyed cache from r17, a large plant is read once
+per change rather than once a minute.
+
+Raising what is **shown** is safer than it sounds because those lists are already ordered
+best-first — the display's element list is named elements, then their children, then siblings,
+then by how many request words they hit — so a higher cap shows more of a ranked list, not a
+longer arbitrary one. Every cap still says out loud when it bites.
+
+If a prompt gets too large for the model, Describe already reports `too_broad` and shrinks what it
+sends; raising these lifts the ceiling, it does not remove that backstop.
+
+## 8c. Checking that nothing else changed
+
+Three tools, three different questions. Run them in this order after applying a patch:
+
+| Tool | Answers | Needs |
+| --- | --- | --- |
+| `tools\verify-fixes.py` | did the patch land on this machine? | nothing |
+| `tools\run-tests.py` | does each part of the code behave? | nothing |
+| `tools\diff-test.py` | **did anything change that was not meant to?** | a copy of the pre-patch code |
+
+The third is the one a test written beside a fix can never answer. Such a test inherits its
+author's assumptions, so it checks what they already thought of; this runs the old code beside
+the new one on the same inputs and reports every disagreement that is not a documented fix.
+
+```
+python-describe\python.exe tools\diff-test.py            against the oldest backup
+python-describe\python.exe tools\diff-test.py --list     what it could compare against
+python-describe\python.exe tools\diff-test.py --against DIR
+```
+
+It finds its reference by itself: `apply-patch.ps1` writes a `backup-<timestamp>` folder every
+time it replaces a file, so the **oldest** one holds the code as it was before any of this was
+applied. Point `--against` at a newer backup to compare two bundles instead. It reads that folder
+and never writes to it — not even a `__pycache__`.
+
+A module the reference does not have is named and skipped, not treated as a failure: files this
+package added have no original by definition.
+
+This is the check that caught the worst defect of the whole review — a log field cap that was
+quietly turning `[{"a": 1}]` into `["{\"a\": 1}\"]`. Every test written for that cap was about
+*size*, so none of them could see a *type* change.
+
 ## 9. Known limits of this QA build
 
 - **Unsigned.** Windows warns once (see section 2). This is normal for QA.
@@ -174,6 +321,11 @@ delete the data; press Enter to keep it.
   not used, because it does not reach a service bound to the IPv4 loopback on every PC (see
   section 3).
 - **Ollama on another PC:** `Setup.cmd -OllamaUrl http://<host>:11434`.
+- **A display's `CONNECTIONS` block only covers the elements that request already grounded** (at
+  most 40). It is derived from them at no extra cost rather than from a full plant index, so an
+  edge to an asset the request did not mention is not shown. The block never claims to be complete.
+- **Peer relations are derived, not stored.** PremHist has no connections endpoint (see 8a), so
+  what Describe knows is what your attributes or `connections.json` say. Nothing writes them back.
 
 ## 10. The viewer will not open
 

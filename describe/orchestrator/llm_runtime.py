@@ -218,6 +218,12 @@ def retry_seconds(timeout_s: int) -> int:
     return max(RETRY_TIMEOUT_MIN_S, int(int(timeout_s) * RETRY_TIMEOUT_FRACTION))
 
 
+# Ollama unloads a model this long after its last call. Its own default is 5m, which evicts an
+# 8 B model between runs of a tool that takes ten minutes.
+KEEP_ALIVE_ENV = "ORCH_OLLAMA_KEEP_ALIVE"
+DEFAULT_KEEP_ALIVE = "30m"
+
+
 def max_call_seconds(timeout_s: int) -> int:
     """The worst case wall time of ONE call_ollama_chat: the attempt plus its retry. A caller
     with a deadline must have this much left before it starts another round, not just a
@@ -497,6 +503,13 @@ async def call_ollama_chat(
     # agentic prompt and yields empty replies. 0 means defer to Ollama's default.
     if getattr(s, "num_ctx", 0):
         payload["options"]["num_ctx"] = int(s.num_ctx)
+    # How long Ollama keeps the model resident after a call. Nothing set one, so its default of
+    # five minutes applied and an 8 B model was evicted and reloaded between runs - and between
+    # calls whenever a round took long enough. The load is paid in full by the next request, on
+    # a budget that is counting. A QA box wants the model resident; 0 or "" defers to Ollama.
+    _ka = os.environ.get(KEEP_ALIVE_ENV, DEFAULT_KEEP_ALIVE).strip()
+    if _ka:
+        payload["keep_alive"] = _ka
     if tools:
         payload["tools"] = tools
 

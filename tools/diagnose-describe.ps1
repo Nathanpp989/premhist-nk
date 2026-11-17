@@ -222,7 +222,7 @@ foreach ($n in @("describe.err.log", "describe.log")) {
     $f = Join-Path $InstallRoot "logs\$n"
     if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
         Write-Host "   --- last 15 of $n" -ForegroundColor DarkGray
-        Get-Content $f -Tail 15 | ForEach-Object { Write-Host "   | $_" -ForegroundColor DarkGray }
+        Get-Content $f -Tail 15 -Encoding UTF8 | ForEach-Object { Write-Host "   | $_" -ForegroundColor DarkGray }
     } else {
         Write-Host "   $n is empty or missing"
     }
@@ -232,9 +232,9 @@ foreach ($n in @("describe.err.log", "describe.log")) {
 foreach ($pair in @(@("calc_describe_log.jsonl", "calc"), @("display_describe_log.jsonl", "display"))) {
     $jl = Join-Path $InstallRoot ("logs\" + $pair[0])
     if (Test-Path $jl) {
-        $n = (Get-Content $jl | Measure-Object -Line).Lines
+        $n = (Get-Content $jl -Encoding UTF8 | Measure-Object -Line).Lines
         Write-Host ("   {0}: {1} line(s); last outcome(s):" -f $pair[0], $n)
-        Get-Content $jl -Tail 3 | ForEach-Object {
+        Get-Content $jl -Tail 3 -Encoding UTF8 | ForEach-Object {
             try {
                 $o = $_ | ConvertFrom-Json
                 Write-Host ("     {0}  outcome={1}  model={2}  {3}s  {4}" -f $o.ts, $o.outcome, $o.model, $o.seconds, $o.headline)

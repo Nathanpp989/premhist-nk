@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+import re
 import sys
 import time
 
@@ -83,18 +84,53 @@ def _engine_state() -> dict:
     return out
 
 
+# Something that actually looks like a version: 0.1.0, 2.4, 1.0.0-qa.20261031.5780466.
+_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.\-]+)?")
+# A leading label on that line. The real VERSION.txt reads "version: 0.1.0-qa.20261031.5780466",
+# so returning the line whole made /health answer `version: "version: 0.1.0-..."` - the field
+# stuttering its own name. r39 shipped that, and a test of mine pinned it by asserting a
+# labelled line comes back whole, which is an assertion encoding a defect rather than a rule.
+_VERSION_LABEL_RE = re.compile(r"^\s*(?:version|ver|release|build)\s*[:=]?\s*", re.I)
+_VERSION_LINES = 20
+
+
 def _version() -> str:
-    """The first line of VERSION.txt beside the install, which is what a bug report quotes."""
+    """The version of the install, for a bug report to quote.
+
+    This took the FIRST LINE of VERSION.txt and returned it. On a real install that line is
+    "PremHist QA package" - a title - so /health answered `version: "PremHist QA package"`, which
+    is a name carrying no version at all. The field looked like it answered the question and did
+    not, and nothing said so: exactly the shape of defect this package exists to find, sitting in
+    its own health route since the route was written.
+
+    So: look for a version rather than assume which line holds one. The first line containing
+    something version-shaped wins; failing that the install folder's own name, which carries it
+    on a default install (PremHist-QA-0.1.0-qa.20261031.5780466); failing that the first non-empty
+    line as before, because a title is still better than nothing for a bug report - but it is the
+    last resort now rather than the first answer."""
+    first_line = ""
     for rel in ("..", "../.."):
         p = os.path.normpath(os.path.join(_HERE, rel, "VERSION.txt"))
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
-                line = f.readline().strip()
-            if line:
-                return line
+                lines = [f.readline().strip() for _ in range(_VERSION_LINES)]
         except OSError:
             continue
-    return "unknown"
+        for line in lines:
+            if line and not first_line:
+                first_line = line
+            if line and _VERSION_RE.search(line):
+                stripped = _VERSION_LABEL_RE.sub("", line).strip()
+                # Strip the label only while something version-shaped survives it. No label in
+                # the set above can currently eat the version, so this branch is insurance
+                # rather than a live path - the suite says as much rather than implying a test
+                # covers it.
+                return (stripped if stripped and _VERSION_RE.search(stripped) else line)[:120]
+    for rel in ("..", "../.."):
+        name = os.path.basename(os.path.normpath(os.path.join(_HERE, rel)))
+        if _VERSION_RE.search(name):
+            return name[:120]
+    return first_line[:120] or "unknown"
 
 
 def _index_state() -> dict:
@@ -117,6 +153,29 @@ def _index_state() -> dict:
         out.update(cs.index_cache_stats())
     except Exception as e:                                   # noqa: BLE001
         out["error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def _features_state() -> dict:
+    """The two grounding features whose whole failure mode is being silently off.
+
+    Deliberately NO reads: /health must stay a cheap GET, so this reports what is CONFIGURED -
+    whether the pass is on, where a declared topology would be loaded from - and leaves the
+    counts to `POST /api/describe/selftest`, which builds the index anyway."""
+    out: dict = {}
+    try:
+        from orchestrator import calc_evidence as ce
+        out["calc_evidence"] = {"enabled": ce.enabled(), "window": ce.window(),
+                                "dry_run": ce.dry_run_enabled()}
+    except Exception as e:                                   # noqa: BLE001
+        out["calc_evidence"] = {"error": f"{type(e).__name__}: {e}"}
+    try:
+        import os as _os
+        from orchestrator import asset_links as al
+        here = _os.path.dirname(_os.path.abspath(__file__))
+        out["connections"] = {"declared_file": al.declared_path(here), "env": al.LINKS_ENV}
+    except Exception as e:                                   # noqa: BLE001
+        out["connections"] = {"error": f"{type(e).__name__}: {e}"}
     return out
 
 
@@ -213,4 +272,5 @@ def health() -> dict:
             "uptime_s": round(time.monotonic() - _STARTED, 1),
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(_START_EPOCH)),
             "selftest": _SELFTEST,
-            "index": _index_state()}
+            "index": _index_state(),
+            "features": _features_state()}

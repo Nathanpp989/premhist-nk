@@ -167,7 +167,7 @@ if ($fail -and $fail -ne "port busy") {
     foreach ($f in @($e, $o)) {
         if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
             Write-Host "   --- $(Split-Path -Leaf $f)" -ForegroundColor DarkGray
-            Get-Content $f -Tail 25 | ForEach-Object { Write-Host "   | $_" -ForegroundColor DarkGray }
+            Get-Content $f -Tail 25 -Encoding UTF8 | ForEach-Object { Write-Host "   | $_" -ForegroundColor DarkGray }
         }
     }
 }
@@ -178,7 +178,7 @@ foreach ($n in @("describe.err.log", "describe.log", "describe.prev.err.log")) {
     $f = Join-Path $InstallRoot "logs\$n"
     if ((Test-Path $f) -and (Get-Item $f).Length -gt 0) {
         Write-Host "   --- last 20 of $n" -ForegroundColor DarkGray
-        Get-Content $f -Tail 20 | ForEach-Object { Write-Host "   | $_" -ForegroundColor DarkGray }
+        Get-Content $f -Tail 20 -Encoding UTF8 | ForEach-Object { Write-Host "   | $_" -ForegroundColor DarkGray }
     } else {
         Write-Host "   $n : empty or missing"
     }

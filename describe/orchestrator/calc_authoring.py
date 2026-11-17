@@ -44,11 +44,14 @@ The one public entry point is the coroutine `draft_calc(...)`. It never raises.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
 import re
+import contextvars
 import time
+import traceback as _tb
 import uuid
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -57,6 +60,20 @@ from . import calc_scope as _cs
 
 MAX_REQUEST_CHARS = 4000
 MAX_TRIES = 3                      # one draft + at most two repairs (design_calc §10.22 step 3)
+
+
+# The recorder lives in calc_scope, because BOTH engines need it and a shared helper in this
+# package is defined once: the display engine deliberately has no unit classifier and no
+# threshold reader of its own, and a second copy of this would be the same mistake.
+# See calc_scope.Spend for why it is reached through a context variable and cannot raise.
+_Spend = _cs.Spend
+_SPEND = _cs.SPEND
+_spent = _cs.spent
+
+# What the person is told when the engine itself broke. Deliberately not the
+# exception: "drafting failed: KeyError: 'units'" reads like something they did.
+INTERNAL_REASON = ("something went wrong inside the Describe service; this is a defect in it, not a limit of your request or of this plant")
+
 NUM_PREDICT = 2000
 MAX_PROMPT_TOKENS = 9000           # estimated as characters / 4; above it → too_broad
 MAX_ATTRIBUTES = 150               # per template / element shown to the model
@@ -312,6 +329,60 @@ def _parse_reply(content: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]
     return obj, None
 
 
+# What a repair round is allowed to cost, and the least it is worth starting with. A round whose
+# whole worst case does not fit in what is left is refused, as before - the difference is that
+# the round is now SIZED to the time remaining instead of being measured against the per-call
+# timeout, which is a number about one call and not about this budget.
+REPAIR_MARGIN_S = 5.0
+MIN_REPAIR_CALL_S = 20
+
+# The model's own caveat about the draft, carried to the person. Named because the loop has to
+# find and replace the previous round's copy of it.
+_ASSISTANT_NOTE = "the assistant noted: "
+
+
+def _repair_room(seconds_left: float, slowest_call_s: float) -> Optional[int]:
+    """The timeout a repair round may use, or None when it is not worth starting.
+
+    `_call_seconds_within` answers "does a round FIT in the budget". That is necessary and not
+    sufficient: MIN_REPAIR_CALL_S is a floor on the budget, not a claim about the model. On a
+    plant where the first call took 100 s, a 45 s repair round cannot finish - it times out, and
+    the loop then used to throw attempt 1's draft away and report the model as unavailable. Four
+    of eleven requests in one real run came back that way, at 300 s and more each, after the
+    budget work made the round start at all.
+
+    What the model has already done on THIS request is the only honest estimate of what it will
+    do next, so a round is started only when at least that much time is available."""
+    room = _call_seconds_within(seconds_left)
+    if room is None:
+        return None
+    if slowest_call_s and room < slowest_call_s:
+        return None
+    return room
+
+
+def _call_seconds_within(seconds_left: float) -> Optional[int]:
+    """The per-call timeout a round may use so its worst case fits in `seconds_left`, or None.
+
+    `max_call_seconds` adds a retry on top of the timeout, so the usable timeout is smaller than
+    the time available; this inverts that rather than assuming the ratio."""
+    if seconds_left < MIN_REPAIR_CALL_S:
+        return None
+    try:
+        from .llm_runtime import max_call_seconds as _mcs
+    except Exception:                                # noqa: BLE001
+        return int(seconds_left)
+    best = None
+    for t in range(int(seconds_left), MIN_REPAIR_CALL_S - 1, -1):
+        try:
+            if float(_mcs(t)) <= seconds_left:
+                best = t
+                break
+        except Exception:                            # noqa: BLE001
+            return None
+    return best
+
+
 def _round_ceiling_s() -> float:
     """The worst case wall time of ONE model round. llm_runtime retries once on a failure, so a
     round costs up to 1.35x the configured per-call timeout: a deadline check that compares only
@@ -334,14 +405,31 @@ def _default_llm_call(call_ollama_chat: Callable[..., Any]) -> Callable[..., Any
     120) and, for gpt-oss models, `think="low"` (as display authoring)."""
     try:
         from .settings import get_settings
-        timeout_s = int(getattr(get_settings(), "calc_authoring_timeout_s", 120))
+        timeout_s_default = int(getattr(get_settings(), "calc_authoring_timeout_s", 120))
     except Exception:
-        timeout_s = 120
+        timeout_s_default = 120
 
     def call(messages: List[Dict[str, Any]], *, format: Any, model: str, temperature: float,
-             options: Dict[str, Any]) -> Any:
+             options: Dict[str, Any], timeout_s: Optional[int] = None) -> Any:
+        """`timeout_s` overrides the settings value for THIS call.
+
+        It was not a parameter here, and the repair loop passes one: r43 sizes each repair round
+        to the time actually left and hands that over as the round's own timeout. So the first
+        repair round ever to start raised
+
+            TypeError: _default_llm_call.<locals>.call() got an unexpected keyword argument 'timeout_s'
+
+        inside the loop, where the handler turns any exception into `llm_unavailable` - a 503
+        blamed on the local model for a defect in the caller. Before r43 the gate stopped the
+        round from starting at all, so the feature was merely dead; after r43 it was dead AND
+        answered 503. Four bundles.
+
+        It was invisible to the suite because every test injects its own llm_call, and a fake
+        written as `async def fn(messages, **k)` accepts anything. The test proved the argument
+        was SENT; nothing proved the shipped callee would take it."""
         extra: Dict[str, Any] = {"think": "low"} if "gpt-oss" in name_key(model or "") else {}
-        return call_ollama_chat(messages, model=model, temperature=temperature, timeout_s=timeout_s,
+        return call_ollama_chat(messages, model=model, temperature=temperature,
+                                timeout_s=int(timeout_s) if timeout_s else timeout_s_default,
                                 format=format, options=options, **extra)
 
     return call
@@ -367,6 +455,10 @@ class _Grounding:
         self.asset_lines: List[str] = []                  # points scope: tag = element | attribute
         self.asset_shown = 0
         self.asset_total = 0
+        # CONNECTIONS: the plant's peer relations (asset_links), which containment cannot express.
+        # "total flow into T-2" needs the set of inlets, and a tank's inlets are its siblings, not
+        # its children — so without this the engine had no way to answer it.
+        self.link_lines: List[str] = []
         # R251: how much of a large plant the points-scope prompt shows (None = all), so the
         # prompt fits MAX_PROMPT_TOKENS on a larger store; matching still uses every tag.
         self.points_cap: Optional[int] = None
@@ -391,16 +483,41 @@ class _Grounding:
                 names.append(str(p["name"]))
         return _dedupe(names)
 
-    def units_of(self, name: str) -> Tuple[Optional[str], Optional[str]]:
-        """(units, point type) of a listed attribute or tag, by name."""
+    def units_of(self, name: str,
+                 dataset: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+        """(units, point type) of a listed attribute or tag.
+
+        `dataset` matters when two datasets hold the same tag name - a site running two
+        collectors, or a live dataset beside a simulation one. Without it this matched by name
+        and returned the FIRST point it found, so a need bound to `tag("SIM", "PMP-101.PV")` was
+        checked against the PLANT point's units: a flow need on a tag reading percent was
+        accepted in silence, because the other PMP-101.PV is in m3/h. That is the same shape as
+        the r32 `bound[0]` defect, one level out."""
         k = name_key(name)
         for a in self._rows():
             if name_key(a.get("name")) == k:
                 return (a.get("tag_units") or a.get("units")), a.get("point_type")
+        pts = [p for p in self.points + self.all_points if name_key(p.get("name")) == k]
+        if dataset:
+            d = name_key(dataset)
+            exact = [p for p in pts if name_key(p.get("dataset")) == d]
+            if exact:
+                return exact[0].get("eng_units"), exact[0].get("point_type")
+            return None, None                        # named a dataset that does not hold it
+        if pts:
+            return pts[0].get("eng_units"), pts[0].get("point_type")
+        return None, None
+
+    def datasets_of(self, name: str) -> List[str]:
+        """Every dataset holding a tag of this name, in the order the grounding lists them."""
+        k = name_key(name)
+        out: List[str] = []
         for p in self.points + self.all_points:
             if name_key(p.get("name")) == k:
-                return p.get("eng_units"), p.get("point_type")
-        return None, None
+                d = str(p.get("dataset") or "").strip()
+                if d and d not in out:
+                    out.append(d)
+        return out
 
     def universe(self) -> str:
         """Everything the grounding says exists, as one lower-case text (absence checks)."""
@@ -410,7 +527,7 @@ class _Grounding:
             bits += [str(p.get("name") or ""), str(p.get("description") or "")]
         for t in self.plant_templates:
             bits.append(str(t.get("name") or ""))
-            bits += [str(a.get("name")) for a in t.get("attributes") or [] if isinstance(a, dict)]
+            bits += [str(a.get("name")) for a in _as_list(t.get("attributes")) if isinstance(a, dict)]
         if self.index is not None:
             bits.append(self.index.universe())
         return " ".join(bits).casefold()
@@ -517,7 +634,7 @@ async def _ground(ground: Any, scope: Dict[str, Any], request: str,
         g.element_count = len(ids)
         sample_ids = ids[:MAX_SAMPLE_ELEMENTS]
         sample = await _g(ground.element, sample_ids[0]) if sample_ids else None
-        by_name = {name_key(a.get("name")): a for a in (sample or {}).get("attributes") or []
+        by_name = {name_key(a.get("name")): a for a in _as_list((sample or {}).get("attributes"))
                    if isinstance(a, dict)}
         g.template_name = str(t.get("name") or "") or None
         g.scope_text = (f"template \"{t.get('name')}\" — the calc runs once for each of its "
@@ -525,7 +642,7 @@ async def _ground(ground: Any, scope: Dict[str, Any], request: str,
         if isinstance(sample, dict):
             g.scope_text += f"; bound tags shown as on {sample.get('path')}"
         rows = [_attr_row(d, by_name.get(name_key(d.get("name"))) if sample else None)
-                for d in t.get("attributes") or [] if isinstance(d, dict) and d.get("name")]
+                for d in _as_list(t.get("attributes")) if isinstance(d, dict) and d.get("name")]
         g.attributes = _rank_attrs(rows, words)
         for r in g.attributes:            # a template calc names attributes, never the sample's tags
             r.pop("tag_name", None)
@@ -540,7 +657,7 @@ async def _ground(ground: Any, scope: Dict[str, Any], request: str,
                                                       if e.get("template_name") else "")
         rows = [_attr_row({"name": a.get("name"), "kind": (a.get("value") or {}).get("kind"),
                            "units": a.get("units"), "category": a.get("category")}, a)
-                for a in e.get("attributes") or [] if isinstance(a, dict) and a.get("name")]
+                for a in _as_list(e.get("attributes")) if isinstance(a, dict) and a.get("name")]
         for r in rows:
             if r["kind"] in ("unbound",):
                 r["kind"] = "tag"
@@ -604,7 +721,7 @@ async def _ground(ground: Any, scope: Dict[str, Any], request: str,
                 n = sum(1 for k in kids if isinstance(k, dict) and k.get("template") == tid)
                 g.child_templates.append({
                     "name": ct.get("name"), "children": n,
-                    "attributes": [_attr_row(d) for d in ct.get("attributes") or []
+                    "attributes": [_attr_row(d) for d in _as_list(ct.get("attributes"))
                                    if isinstance(d, dict) and d.get("name")][:MAX_ATTRIBUTES]})
 
     # The site(s) of the instances: zone and shift pattern (shift triggers, shift_start/_end).
@@ -629,6 +746,16 @@ async def _ground(ground: Any, scope: Dict[str, Any], request: str,
         site_ids = [1]
     by_id = {s.get("id"): s for s in sites_doc.get("sites") or [] if isinstance(s, dict)}
     g.sites = [by_id[i] for i in site_ids if i in by_id]
+    focus = list(sample_ids)
+    if isinstance(scope.get("element"), int):
+        focus.append(int(scope["element"]))
+    # A request that asks about topology ("the total flow into T-2", "everything that feeds the
+    # header") widens the focus along the graph, so the inlets are in the prompt rather than only
+    # the edges that happen to touch the scope. A request that asks nothing pays nothing.
+    g.link_lines = _cs.link_lines(index, _cs.link_focus(index, focus, request) or None)
+    _attach_states(g.attributes, index)
+    for t in g.child_templates:
+        _attach_states(_as_list(t.get("attributes")), index)
     return g
 
 
@@ -800,6 +927,56 @@ Electric rules, or "flag points that break the rules":
 """ + _EXAMPLES
 
 
+MAX_STATES = 12                    # state codes listed for one digital tag
+MAX_STATE_NAME = 40                # characters of one state's name (a prompt line is budgeted)
+
+
+def _states_of(p: Any) -> str:
+    """`  states: 0=Stopped, 2=Running` for a digital tag, else `""`.
+
+    The CODES are shown, not only the names. A display binds a state symbol by name and never
+    needs them; a calc compares against the number, so "alert when the pump is not Running" is
+    unanswerable without knowing that Running is 2. PremHist already sends them - `search_points`
+    is called with `with=latest,states` - and this prompt dropped them, so the model had to guess
+    a code or the person had to write one by hand."""
+    st = (p or {}).get("states") if isinstance(p, dict) else None
+    if not isinstance(st, dict) or not st:
+        return ""
+    try:
+        items = sorted(st.items(), key=lambda kv: int(kv[0]))
+    except (TypeError, ValueError):
+        items = sorted(st.items(), key=lambda kv: str(kv[0]))
+    shown = items[:MAX_STATES]
+    # Each name capped as well as the count. A state set is plant data, so one 5,000-character
+    # name would otherwise become a 5,000-character prompt line - the count alone is not a bound.
+    out = "  states: " + ", ".join(f"{_clean(k, 24)}={_clean(v, MAX_STATE_NAME)}" for k, v in shown)
+    if len(items) > len(shown):
+        out += f", … and {len(items) - len(shown)} more"
+    return out
+
+
+def _attach_states(rows: Sequence[Dict[str, Any]], index: Optional["_cs.PlantIndex"]) -> None:
+    """Give each attribute row the state map of the tag it is bound to, from the plant index.
+
+    The element read carries a bound tag's dataset, name, units and type but no states; the point
+    list carries states. Joining them here is what lets a TEMPLATE scope - where the prompt lists
+    attributes rather than tags - name a run state by its word."""
+    if index is None or not rows:
+        return
+    by_name: Dict[str, Any] = {}
+    for p in getattr(index, "points", None) or []:
+        if isinstance(p, dict) and p.get("name") and isinstance(p.get("states"), dict) and p["states"]:
+            by_name.setdefault(name_key(p["name"]), p["states"])
+    if not by_name:
+        return
+    for r in rows:
+        if r.get("states") or not r.get("tag_name"):
+            continue
+        st = by_name.get(name_key(r["tag_name"]))
+        if st:
+            r["states"] = st
+
+
 def _fmt_attr(a: Dict[str, Any]) -> str:
     bits = [a.get("kind") or "?"]
     if a.get("point_type"):
@@ -819,11 +996,15 @@ def _fmt_attr(a: Dict[str, Any]) -> str:
                 else " [output candidate: no tag yet]")
     elif a.get("kind") == "static":
         role = " [static value]"
-    return f"- '{a['name']}' — " + ", ".join(bits) + role
+    # str() on each: a plant whose attribute carries a number where a word belongs made this
+    # join raise "sequence item 1: expected str instance, float found", which the guard then
+    # served as "I could not draft that".
+    return (f"- '{a.get('name')}' — " + ", ".join(str(b) for b in bits)
+            + str(role) + str(_states_of(a)))
 
 
 def _fmt_site(s: Dict[str, Any]) -> str:
-    zone = s.get("zone") or []
+    zone = _as_list(s.get("zone"))
     rule = zone[-1].get("rule") if zone and isinstance(zone[-1], dict) else "UTC0"
     head = f"- site \"{s.get('name')}\" (zone {rule})"
     sh = s.get("shifts")
@@ -878,6 +1059,24 @@ _NOT_A_LIMIT_NUM_RE = re.compile(
     r")\b", re.I)
 
 
+# A spelled duration is not a limit either. The digit form was already blanked below; without
+# the same for words, teaching `_numbers_in` to read "forty-four" would also have read the 15 in
+# "every fifteen minutes" as a limit the person had stated - licensing an invented limit of 15.
+_SPELLED_NUM_WORDS = (r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+                      r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+                      r"thirty|forty|fourty|fifty|sixty|seventy|eighty|ninety)")
+_NOT_A_LIMIT_WORD_RE = re.compile(
+    r"\b" + _SPELLED_NUM_WORDS + r"(?:[-\s]" + _SPELLED_NUM_WORDS + r")?"
+    r"(?:\s+(?:hundred|thousand))?"
+    r"\s*-?\s*(?:sigma|sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|"
+    r"day|days|week|weeks|month|months|year|years|sample|samples|point|points|"
+    r"subgroup|subgroups|rule|rules)\b", re.I)
+
+
+# A clause carrying nothing but numbers and separators continues the one before it.
+_NUMBERS_ONLY_RE = re.compile(r"[-+0-9.,\s]*(?:and|to|or)?[-+0-9.,\s]*")
+
+
 def _numbers_in(text: str) -> set:
     """The numbers the request states AS LIMITS, normalized by magnitude (`56`, `56.0`, `+56` and
     `-56` are one): the numbers of a clause that names a limit, minus the ones written as a period
@@ -888,14 +1087,223 @@ def _numbers_in(text: str) -> set:
     Deliberately strict: a limit phrasing this misses makes the draft `needs_limits`, which asks
     the person for the numbers — the outcome §10.36.20 prefers over an invented limit."""
     out: set = set()
-    for clause in _CLAUSE_SPLIT_RE.split(text or ""):
-        if not _LIMIT_CUE_RE.search(clause):
+    # Two ways the clause splitter lost a limit the person stated, both of them commas:
+    #   "limits 1,500 to 2,000" -> "limits 1" | "500 to 2" | "000", and only the first carries
+    #     the cue, so the answer was {1.0} and the real limits were dropped as invented.
+    #   "limits 44, 56"         -> "limits 44" | " 56", so 56 was dropped the same way.
+    # The group's own comma is protected across the split, and a clause that is nothing but
+    # numbers inherits the cue from the clause before it.
+    protected = _thr._THOUSANDS_RE.sub(lambda m: m.group(0).replace(",", "\x00"), text or "")
+    clauses = [c.replace("\x00", ",") for c in _CLAUSE_SPLIT_RE.split(protected)]
+    cued = False
+    for clause in clauses:
+        if _LIMIT_CUE_RE.search(clause):
+            cued = True
+        elif cued and clause.strip() and _NUMBERS_ONLY_RE.fullmatch(clause.strip()):
+            pass                                     # "limits 44, 56": the tail of a cued clause
+        else:
+            cued = False
             continue
-        for m in _NUM_RE.finditer(_NOT_A_LIMIT_NUM_RE.sub(lambda x: " " * len(x.group(0)), clause)):
-            try:
-                out.add(abs(float(m.group(0))))
-            except ValueError:
-                continue
+        # "limits 1,500 to 2,000" used to yield {1.0}: the plain scan read the group as pieces,
+        # so the person's own limits were then dropped as invented. "1e3" came out as 1 and 3.
+        # `all_numbers_in` reads grouped, exponent and spelled forms, and blanks what it has
+        # matched so a group is never also read as its parts.
+        clean = _NOT_A_LIMIT_NUM_RE.sub(lambda x: " " * len(x.group(0)), clause)
+        clean = _NOT_A_LIMIT_WORD_RE.sub(lambda x: " " * len(x.group(0)), clean)
+        out |= _thr.all_numbers_in(clean)
+    return out
+
+
+# The shared definition lives in thresholds.py, because r26 guarded a calc body and left the
+# display's colour rules unguarded doing the same thing. These stay as the names the rest of this
+# module (and the tests) already use, and delegate.
+from . import thresholds as _thr                      # noqa: E402
+
+_CMP_NUM_RE = _thr._CMP_NUM_RE
+_FREEZING_RE = _thr.FREEZING_RE
+_PH_ANCHOR_RE = _thr.PH_ANCHOR_RE
+
+
+def _fmt_num(v: float) -> str:
+    return _thr.fmt_num(v)
+
+
+def _all_numbers_in(text: str) -> set:
+    return _thr.all_numbers_in(text)
+
+
+def _body_thresholds(body: Any) -> List[float]:
+    return _thr.body_thresholds(body)
+
+
+def _temp_scale(units: Optional[str]) -> Optional[str]:
+    return _thr.temp_scale(units)
+
+
+def _objective_numbers(request: str, units: Optional[str]) -> set:
+    return _thr.objective_numbers(request, units, _unit_class(units))
+
+
+def _threshold_guard(doc: Dict[str, Any], request: str,
+                     units: Optional[str] = None) -> Optional[List[float]]:
+    """§10.36.20 again, for the body rather than the chart. "flag when the bearing temperature is
+    hot" carries no number, and the model answered it with `> 90` - a judgement about this plant,
+    presented as a drafted calc with nothing to say where 90 came from. Twelve magnitude words
+    ("hot", "warm", "cold", "room temperature", "higher/lower than usual", "high", "normal",
+    "low", "how high") all did this. The chart guard could not see it, because the number is in
+    `body`, and the prompt rule is written for the SQC `limits` object.
+
+    Returns the unstated thresholds, or None when every one of them is a number the person
+    actually wrote. Dropping them is not an option here - a body with the number removed does not
+    parse - so the caller asks for them instead, which is the outcome the rule prefers."""
+    found = _thr.body_thresholds((doc or {}).get("body"))
+    if not found:
+        return None
+    return _thr.unstated(found, request, units, _unit_class(units)) or None
+
+
+# A calc body names a state as a double-quoted word inside a call, beside the single-quoted
+# attribute it belongs to: TimeEq('Run State', 'y', 't', "Running"). The attribute is matched
+# against what is actually listed, so 'y' and 't' - time tokens, not attributes - cannot be
+# mistaken for one.
+_BODY_CALL_RE = re.compile(r"\b\w+\s*\(([^()]*)\)")
+_BODY_SQ_RE = re.compile(r"'([^']*)'")
+_BODY_DQ_RE = re.compile(r'"([^"]*)"')
+MAX_STATE_NOTES = 4
+
+
+def _state_notes(doc: Dict[str, Any], g: "_Grounding") -> List[str]:
+    """A calc comparing against a state the tag never reports.
+
+    The display engine got this check first; the calc engine kept drafting without it, so "run
+    hours in Tripped" on a pump whose states are Stopped / Starting / Running produced a calc
+    that returns zero for ever and says nothing. That is the same silent wrong answer, and the
+    same split - a rule on one engine and not the other - that hid the threshold guard, the
+    convention and the standard in turn.
+
+    A note, not a refusal: the person asked for 'Tripped' and meant it. What is wrong is that
+    this tag cannot say it, and the useful answer is which states it can."""
+    body = str((doc or {}).get("body") or "")
+    if not body or '"' not in body:
+        return []
+    from . import calc_scope as _cs
+    rows = {name_key(str(r.get("name") or "")): r for r in (getattr(g, "attributes", None) or [])
+            if isinstance(r, dict) and r.get("name")}
+    if not rows:
+        return []
+
+    def states_of(attr: str, row: Dict[str, Any]) -> Tuple[Any, str, str, bool]:
+        """(states, tag name, point type, resolved) for an attribute.
+
+        The prompt row carries the point TYPE but not always the tag name, and the states live
+        on the point - so a template scope had the type and nothing to join on. The index holds
+        both, and it is already built.
+
+        `resolved` is True only where a point was actually read. Without it, "this digital tag
+        has no state set" and "this attribute's point could not be found" are the same answer,
+        and the only safe thing to do with that answer is to say nothing - which is what hid a
+        state rule that can never match."""
+        st = row.get("states")
+        tag_nm = str(row.get("tag_name") or "")
+        ptype = str(row.get("point_type") or "")
+        if st:
+            return st, tag_nm or attr, ptype, True
+        idx = getattr(g, "index", None)
+        if idx is None:
+            return None, tag_nm or attr, ptype, False
+        want = name_key(attr)
+        try:
+            # The row usually carries the tag name already, and the point list carries the
+            # states, so join them directly before walking templates. `_attach_states` does the
+            # same join for the PROMPT, but it indexes only non-empty state maps - an empty one
+            # adds nothing to a prompt line - so a digital tag with no state set never reaches
+            # the row, and the template walk cannot help a scope whose templates are not loaded.
+            # Here the empty map is the answer, so it is kept and reported as resolved.
+            if tag_nm:
+                for pt in (getattr(idx, "points", None) or []):
+                    if not isinstance(pt, dict):
+                        continue
+                    if name_key(str(pt.get("name") or "")) == name_key(tag_nm):
+                        return (pt.get("states") or {}, tag_nm,
+                                ptype or str(pt.get("point_type") or ""), True)
+            for t in idx.templates:
+                for a in t.attrs:
+                    if name_key(str(a["name"])) != want:
+                        continue
+                    for _e, tg in idx.bound(t, str(a["name"])):
+                        nm = str((tg or {}).get("name") or "")
+                        ptype = ptype or str((tg or {}).get("point_type") or "")
+                        for pt in (getattr(idx, "points", None) or []):
+                            if not isinstance(pt, dict):
+                                continue
+                            if name_key(str(pt.get("name") or "")) == name_key(nm):
+                                # The point was read: {} here means "no state set", not
+                                # "unknown", and that distinction is the whole point.
+                                return pt.get("states") or {}, nm or attr, ptype, True
+                        if nm:
+                            tag_nm = nm
+        except Exception:                            # noqa: BLE001
+            pass
+        return None, tag_nm or attr, ptype, False
+    out: List[str] = []
+    seen: set = set()
+    for args in _BODY_CALL_RE.findall(body):
+        attrs = [a for a in _BODY_SQ_RE.findall(args) if name_key(a) in rows]
+        literals = [l for l in _BODY_DQ_RE.findall(args) if l.strip()]
+        if not attrs or not literals:
+            continue
+        for a in attrs:
+            r = rows[name_key(a)]
+            st, tag_name, ptype, resolved = states_of(a, r)
+            for lit in literals:
+                if len(out) >= MAX_STATE_NOTES:
+                    return out
+                verdict = _cs.state_verdict(st, lit)
+                if verdict is None:
+                    continue
+                note = _cs.state_note(tag_name, lit, verdict, ptype, resolved=resolved)
+                if note and note not in seen:
+                    seen.add(note)
+                    out.append(_cs.note("state.absent", note))
+    return out
+
+
+MAX_PREFERENCE_NOTES = 3
+
+
+def _binding_preference_notes(needs: Sequence[Dict[str, Any]], g: "_Grounding") -> List[str]:
+    """The plant has an attribute for this quantity, and the model bound something else.
+
+    A note, not a refusal. The units are right and the model may have had a reason - a quantity
+    is sometimes taken from a differently named source. What is not acceptable is saying nothing
+    while an attribute with the person's own word on it sits unused. The matching itself is
+    `calc_scope.better_named`, because the display engine asks the same question."""
+    out: List[str] = []
+    try:
+        rows = _site_rows(g)
+    except Exception:                                # noqa: BLE001
+        return out
+    if not rows:
+        return out
+    # Stable order, so a draft that emits more than the cap always reports the same ones.
+    seen: set = set()
+    for n in sorted(needs or [], key=lambda x: (_clean(x.get("quantity"), 80),
+                                                str(x.get("attribute") or ""))):
+        if len(out) >= MAX_PREFERENCE_NOTES:
+            break
+        q = _clean(n.get("quantity"), 80)
+        a = n.get("attribute")
+        if not q or not isinstance(a, str) or not a.strip():
+            continue
+        a = _norm_ref(a)
+        named = _cs.better_named(rows, q, a)
+        if not named or (q, a) in seen:
+            continue
+        seen.add((q, a))
+        shown = ", ".join(f"'{x}'" for x in named)
+        out.append(_cs.note("preference.name",
+                            f"the draft reads '{a}' for the {q}; this plant also has {shown}, "
+                            f"which carries that word - check it is the one you meant"))
     return out
 
 
@@ -923,10 +1331,24 @@ def _limit_guard(doc: Dict[str, Any], request: str) -> Optional[str]:
     return None
 
 
+
+def _as_list(v: Any) -> list:
+    """`v` when it is a list, else []. `x.get(k) or []` looks like this and is not: it replaces a
+    FALSY value, so a truthy wrong type - 1.0, True, "text" - passes straight through and the
+    next `for` raises. A historian answering `attributes: 1.0` took down every draft that way,
+    and the fuzz sweep called it clean for bundles because the crash was caught by the
+    never-raises guard and served as an ordinary refusal."""
+    return v if isinstance(v, list) else []
+
+
+def _as_dict(v: Any) -> Dict[str, Any]:
+    """`v` when it is a dict, else {}. See `_as_list`: `or {}` has the same hole."""
+    return v if isinstance(v, dict) else {}
+
 def _fmt_catalog(cat: Dict[str, Any]) -> str:
     lines: List[str] = ["FUNCTIONS (the closed catalog; nothing else exists):"]
     by_cat: Dict[str, List[str]] = {}
-    for f in cat.get("functions") or []:
+    for f in _as_list(cat.get("functions")):
         if not isinstance(f, dict) or not f.get("name"):
             continue
         sig = f.get("signature") or f["name"]
@@ -936,11 +1358,11 @@ def _fmt_catalog(cat: Dict[str, Any]) -> str:
     for c, fs in by_cat.items():
         lines.append(f"{c}:")
         lines.extend(fs)
-    t = cat.get("time") or {}
+    t = _as_dict(cat.get("time"))
     if t:
-        lines.append("TIME tokens: " + " ".join(str(x) for x in t.get("tokens") or [])
-                     + "; offset units " + " ".join(str(x) for x in t.get("offset_units") or [])
-                     + "; e.g. " + " ".join(str(x) for x in t.get("examples") or []))
+        lines.append("TIME tokens: " + " ".join(str(x) for x in _as_list(t.get("tokens")))
+                     + "; offset units " + " ".join(str(x) for x in _as_list(t.get("offset_units")))
+                     + "; e.g. " + " ".join(str(x) for x in _as_list(t.get("examples"))))
     trig = [f"  {json.dumps(x.get('example'), ensure_ascii=False)} — {_clean(x.get('meaning'), 120)}"
             for x in cat.get("triggers") or [] if isinstance(x, dict) and x.get("example") is not None]
     if trig:
@@ -959,7 +1381,7 @@ def _fmt_catalog(cat: Dict[str, Any]) -> str:
                                               if isinstance(r, dict)))
         lines.append("SQC example (individuals, stated limits): " + json.dumps(_SQC_EXAMPLE_LITERAL))
         lines.append("SQC example (X-bar, attribute limits that exist): " + json.dumps(_SQC_EXAMPLE_ATTR))
-    lim = cat.get("limits") or {}
+    lim = _as_dict(cat.get("limits"))
     if lim:
         lines.append(f"LIMITS: max_lookback at most {lim.get('max_lookback_max')}, "
                      f"at most {lim.get('max_triggers_per_day')} triggers per day")
@@ -1046,7 +1468,8 @@ def _grounding_text(g: _Grounding) -> str:
                        + (f", units {p['eng_units']}" if p.get("eng_units") else "")
                        # a tag whose asset is known: that says what it is (its family keeps the text)
                        + (f" = {asset}" if asset else (f", {_clean(p.get('description'), 80)}"
-                                                        if p.get("description") else "")))
+                                                        if p.get("description") else ""))
+                       + _states_of(p))
         if len(shown) < len(g.points):
             out.append(f"- … and {len(g.points) - len(shown)} more tags found (less related to the "
                        "request; not shown)")
@@ -1054,6 +1477,7 @@ def _grounding_text(g: _Grounding) -> str:
         out.append("ASSET MAP — what each tag IS (tag = element | attribute; a tag's description may not "
                    f"say it; {g.asset_shown} of {g.asset_total} bindings shown):")
         out.extend(g.asset_lines)
+    out.extend(g.link_lines)
     if g.all_points:
         out.extend(_families(g.all_points, g.families_cap))
     if g.plant_templates:
@@ -1061,7 +1485,7 @@ def _grounding_text(g: _Grounding) -> str:
         out.append("TEMPLATES in this plant (for orientation; a calc on specific tags reads TAGS): " + "; ".join(
             f"{t.get('name')} (" + ", ".join(
                 f"{a.get('name')}" + (f" {a['units']}" if a.get("units") else "")
-                for a in (t.get("attributes") or [])[:na] if isinstance(a, dict)) + ")"
+                for a in (_as_list(t.get("attributes")))[:na] if isinstance(a, dict)) + ")"
             for t in g.plant_templates[:nt])
             + (f"; … and {len(g.plant_templates) - nt} more" if len(g.plant_templates) > nt else ""))
     if g.sites:
@@ -1142,7 +1566,36 @@ def _build_document(obj: Dict[str, Any], scope: Dict[str, Any], current: Optiona
     return doc
 
 
-def _problem_line(p: Dict[str, Any]) -> str:
+# Codes that mean "that output name is taken". PremHist names the problem; the hint used to say
+# "name a NEW output attribute" and leave the model to invent one, which costs a whole repair
+# round and can collide again. A free name is cheap to work out from the rows already grounded.
+_TAKEN_OUTPUT_CODES = frozenset({"output_has_history", "output_owned", "cycle", "not_a_tag"})
+MAX_FREE_NAME_TRIES = 50
+
+
+def _free_output_name(base: str, g: "_Grounding") -> Optional[str]:
+    """A variant of `base` that no attribute on this plant already uses, or None.
+
+    Suffixed rather than reworded: "Hourly Flow Average 2" keeps the person's own words, which a
+    name the model invents from scratch does not."""
+    stem = _clean(base, 80).strip()
+    if not stem:
+        return None
+    try:
+        taken = {name_key(str(r.get("name") or "")) for r in (_input_rows(g) or []) if isinstance(r, dict)}
+        taken |= {name_key(str(p.get("name") or "")) for p in (getattr(g, "points", None) or [])
+                  if isinstance(p, dict)}
+    except Exception:                                # noqa: BLE001
+        return None
+    for n in range(2, MAX_FREE_NAME_TRIES + 2):
+        cand = f"{stem} {n}"
+        if name_key(cand) not in taken:
+            return cand
+    return None
+
+
+def _problem_line(p: Dict[str, Any], g: Optional["_Grounding"] = None,
+                  doc: Optional[Dict[str, Any]] = None) -> str:
     where = []
     if p.get("element") is not None:
         where.append(f"element {p['element']}")
@@ -1153,7 +1606,19 @@ def _problem_line(p: Dict[str, Any]) -> str:
     hints = [h for rx, h in _MESSAGE_HINTS if rx.search(str(p.get("message") or ""))]
     if not hints and _HINTS.get(str(p.get("code"))):
         hints = [_HINTS[str(p.get("code"))]]
-    return line + (f" — fix: {hints[0]}" if hints else "")
+    out = line + (f" — fix: {hints[0]}" if hints else "")
+    # ...and where the problem is that the output name is taken, say which name IS free rather
+    # than asking for "a NEW output attribute" and hoping. The model collided once already.
+    if g is not None and str(p.get("code")) in _TAKEN_OUTPUT_CODES:
+        base = ""
+        if isinstance(doc, dict):
+            outs = doc.get("outputs")
+            if isinstance(outs, list) and outs and isinstance(outs[0], dict):
+                base = str(outs[0].get("attribute") or "")
+        free = _free_output_name(base, g) if base else None
+        if free:
+            out += f" — '{free}' is free on this plant; use it in outputs and in the output statement"
+    return out
 
 
 def _dedupe_problems(probs: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1176,19 +1641,19 @@ def _verdict(v: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, An
     instance): every document error and every instance error (the same problem on several elements
     once), an instance that does not resolve with no stated error, no instance at all, and a
     missing hash or read-back. Repairable: R68's `empty_window_at_trigger`."""
-    probs = [p for p in v.get("problems") or [] if isinstance(p, dict)]
+    probs = [p for p in _as_list(v.get("problems")) if isinstance(p, dict)]
     errors = [p for p in probs if p.get("severity") == "error"]
     warnings = [p for p in probs if p.get("severity") != "error"]
-    inst = [i for i in v.get("instances") or [] if isinstance(i, dict)]
+    inst = [i for i in _as_list(v.get("instances")) if isinstance(i, dict)]
     # Phases 3-7 are per instance (R16): unknown references, units, R68's warning live there.
     for i in inst:
-        for p in i.get("problems") or []:
+        for p in _as_list(i.get("problems")):
             if isinstance(p, dict) and p.get("severity") != "error":
                 q = dict(p)
                 q.setdefault("element", i.get("element"))
                 warnings.append(q)
     for i in inst:
-        own = [p for p in i.get("problems") or [] if isinstance(p, dict) and p.get("severity") == "error"]
+        own = [p for p in _as_list(i.get("problems")) if isinstance(p, dict) and p.get("severity") == "error"]
         for p in own:
             q = dict(p)
             q.setdefault("element", i.get("element"))
@@ -1234,7 +1699,7 @@ def _plural(name: Optional[str]) -> str:
 def _coverage_note(v: Dict[str, Any], template_name: Optional[str]) -> Optional[str]:
     """R200: where the calc will run — "runs on 4 of 10 pumps; not on 6 (Vibration has no tag)"
     — when some instances are inactive (an input of theirs has no tag). None when all run."""
-    inst = [i for i in v.get("instances") or [] if isinstance(i, dict)]
+    inst = [i for i in _as_list(v.get("instances")) if isinstance(i, dict)]
     off = [i for i in inst if i.get("inactive")]
     if not off:
         return None
@@ -1298,13 +1763,42 @@ _UNIT_CLASSES: List[Tuple[str, "re.Pattern[str]"]] = [(k, re.compile(rx)) for k,
     ("current", r"^(m|k)?a$|^amps?$"),
     ("voltage", r"^(m|k)?v$|^volts?$"),
     ("temperature", r"^°?[cfk]$|^deg[cf]$|^celsius$|^fahrenheit$"),
-    ("pressure", r"^(k|m|g)?pa[ag]?$|^m?bar[ag]?$|^psi[ag]?$|^mmhg$|^(mm|in)h2o$|^atm$"),
+    # Water column covers `m`, `ft` and `cm` as well as `mm`/`in`, and the `WC`/`WG` spellings:
+    # a pump head logged in metres of water is a pressure, and `mH2O` used to classify as
+    # nothing at all, which left the dimension guard with no opinion about it.
+    ("pressure", r"^(k|m|g)?pa[ag]?$|^m?bar[ag]?$|^psi[ag]?$|^mmhg$|^(mm|cm|m|in|ft)h2o$"
+                 r"|^(mm|cm|in|ft)?w[cg]$|^atm$"),
     ("volflow", r"^(m3|l|gal|ft3|bbl|ml|cm3|scf|nm3)/(s|min|h|d)$|^(gpm|lpm|cfm|scfm)$"),
     ("massflow", r"^(kg|g|t|lb|klb|ton|tonne)/(s|min|h|d)$|^tph$"),
     ("volume", r"^(m3|l|gal|ft3|bbl|ml|cm3)$"),
     ("mass", r"^(kg|g|t|lb|ton|tonne)$"),
     ("speed", r"^(mm|in|m)/s$|^ips$"),
     ("length", r"^(m|mm|cm|km|ft|in)$"),
+    # Appended deliberately: first match wins, so these only ever classify a unit that used to
+    # come back None. `n·m` also spells nanometre; a historian tag in nanometres is not a thing
+    # this product sees, and `length` does not claim `nm`, so torque takes it.
+    ("ph", r"^ph$"),
+    ("conductivity", r"^(µ|u|m)?s/cm$|^(µ|u|m)?s/m$"),
+    ("frequency", r"^k?hz$|^hertz$"),
+    ("rotspeed", r"^rpm$|^r/min$|^min-1$"),
+    ("torque", r"^k?n[·*.]?m$|^lbf[·*.]?(ft|in)$|^ft[·*.]?lbf?$|^kgf[·*.]?m$"),
+    ("density", r"^(kg|g|lb)/(m3|cm3|ml|l|dm3|ft3)$|^sg$"),
+    ("accel", r"^m/s2$|^mm/s2$|^gn$"),
+    # Appended for the same reason as the block above: first match wins, so these only ever
+    # classify a unit that used to come back None. Shared units (ppm, mg/L) go to one
+    # `concentration` class rather than to the quantity, because a hardness, a salinity and a
+    # moisture are all reported in them and a unit cannot tell them apart.
+    ("viscosity", r"^c?p$|^mpa[.*\u00b7]?s$|^cst$|^mm2/s$|^pa[.*\u00b7]?s$"),
+    ("turbidity", r"^ntu$|^fnu$|^ftu$|^jtu$"),
+    ("concentration", r"^pp[mb]$|^mg/l$|^ug/l$|^\u00b5g/l$|^g/l$|^mol/l$|^gpg$|^meq/l$"),
+    ("salinity", r"^psu$|^ppt$"),
+    # Reciprocal pressure, which is what an isothermal compressibility is read in. Nothing
+    # claimed these - the pressure patterns are all anchored, so `1/kpa` and `psi-1` matched
+    # nothing and arrived at the dimension guard with no opinion attached. A compressibility
+    # FACTOR (Z) is dimensionless and still classifies as nothing, which is correct: a bare
+    # ratio carries no unit to check, and the guard does not second-guess what it cannot read.
+    ("compressibility", r"^1/(k|m|g)?pa[ag]?$|^(k|m|g)?pa-1$|^1/bar$|^bar-1$|^1/psi$|^psi-1$"
+                        r"|^1/atm$"),
 ]]
 _CLASS_WORDS: List[Tuple[str, "re.Pattern[str]"]] = [(k, re.compile(rx, re.I)) for k, rx in [
     ("energy", r"\benergy\b|\b[km]wh\b"),
@@ -1316,6 +1810,47 @@ _CLASS_WORDS: List[Tuple[str, "re.Pattern[str]"]] = [(k, re.compile(rx, re.I)) f
     ("length", r"\bhead\b|\blength\b"),
     ("volflow", r"volume\s*/\s*time|\bvolume flow|\bvolumetric\b|\bm3/h\b|\bl/min\b|\bgal/min\b|\bgpm\b"),
     ("massflow", r"mass\s*/\s*time|\bmass flow\b|\bkg/h\b|\bt/h\b"),
+    ("ph", r"\bph\b|\bacidic\b|\bacidity\b|\balkaline\b|\balkalinity\b|\bbasicity\b"),
+    ("conductivity", r"\bconductivit|\bconductance\b"),
+    ("frequency", r"\bfrequency\b|\bhertz\b"),
+    ("rotspeed", r"\brpm\b|\brotational speed\b|\bshaft speed\b|\brevolutions? per min"),
+    ("torque", r"\btorque\b"),
+    ("density", r"\bdensit|\bspecific gravity\b"),
+    # Words whose quantity is legitimately read in more than one dimension. Each is listed once
+    # per dimension; _kind_classes unions the matches, so the guard accepts any of them and still
+    # refuses the ones that are nothing to do with it.
+    #   level     - a percentage of span, a depth, a volume, or the head a DP cell reports in kPa
+    #   vibration - a velocity (mm/s), an acceleration (m/s2, and "g", which `mass` claims
+    #               first), or a displacement (µm)
+    #   speed     - linear or rotational
+    ("percent", r"\blevel\b"), ("length", r"\blevel\b"), ("volume", r"\blevel\b"),
+    ("pressure", r"\blevel\b"),
+    ("speed", r"\bvibration\b|\bvibrating\b"), ("accel", r"\bvibration\b|\bvibrating\b"),
+    ("length", r"\bvibration\b|\bvibrating\b"), ("mass", r"\bvibration\b|\bvibrating\b"),
+    ("speed", r"\bspeed\b"), ("rotspeed", r"\bspeed\b"),
+    # Quantities the vocabulary had never heard of, so nothing could be said about them however
+    # they were mapped. Several are read in more than one dimension and each is listed once per
+    # dimension, as `level` and `vibration` are above.
+    ("viscosity", r"\bviscosit|\bviscous\b"),
+    ("turbidity", r"\bturbidit|\bhaze\b|\bcloudiness\b"),
+    ("percent", r"\bopacit|\bmoistur|\bhumidit"),
+    ("concentration", r"\bmoistur|\bhardness\b|\bsalinit|\bconcentration\b|\bdissolved\b"),
+    ("salinity", r"\bsalinit"),
+    ("percent", r"\bsolids\b|\bpurity\b"), ("concentration", r"\bsolids\b|\bpurity\b"),
+    # `head` was already a `length` (see the entry above, beside `length` itself) and that was
+    # the whole problem: `length` is not in _CHECKED_KINDS, so the word derived a kind that
+    # nothing enforced, and because it HAD a kind the per-site path used to be skipped as well.
+    # Head is read either as a height of liquid or as the pressure that height exerts, so the
+    # missing dimension is `pressure` - adding it is what gives the static guard something to
+    # enforce, and `_missing_needs` now asks the plant either way. `\bhead\b` does not match
+    # `header` or `headloss`, and "head loss" spelt as two words matches on `head`.
+    ("pressure", r"\bhead\b"),
+    # The last two words the gap ledger was carrying. Ovality is a deviation from round, read
+    # either as an absolute (mm) or as a fraction of the nominal diameter (%), so like `level`
+    # it is listed once per dimension. `\bovalit` rather than `\bovality\b`, because `\b` cannot
+    # match between `t` and `y` - the mistake `\bhumidit\b` made.
+    ("length", r"\bovalit"), ("percent", r"\bovalit"),
+    ("compressibility", r"\bcompressibilit"),
 ]]
 # Request phrases that name a result unit ("in kWh", "in liters per minute", "in DEG F").
 _REQ_UNITS: List[Tuple[str, "re.Pattern[str]"]] = [(k, re.compile(rx, re.I)) for k, rx in [
@@ -1342,7 +1877,24 @@ def unit_display(u: Optional[str]) -> str:
     return re.sub(r"(?<=[A-Za-z%°µ])(?<!H)(\d+)(?=$|[/·*\s)])", lambda m: m.group(1).translate(_SUPERSCRIPT), t)
 
 
-def _unit_class(u: Optional[str]) -> Optional[str]:
+# Both tables are module-level constants and both functions are pure walks over them, so the
+# answer for a given string never changes within a process. They are called once per plant row
+# by the per-site scans - a 2,000-row plant has perhaps twenty distinct unit strings between
+# them - and `_kind_classes` walks about fifty patterns at 13 us a call. Caching the repeats is
+# most of the remaining cost of that scan. Bounded, because the inputs come from plant data.
+def _unit_class(u: Any) -> Optional[str]:
+    """The quantity class of a unit string, memoised.
+
+    The cache is reached through this wrapper rather than decorating the worker directly:
+    lru_cache HASHES its argument before the body runs, so the body's own `str(u or "")` never
+    got the chance to make a list or a dict safe - PremHist answering `units: []` raised
+    "unhashable type: 'list'" from the cache lookup. The memoisation was added in r35 and took
+    this with it; before that the same call worked."""
+    return _unit_class_cached(u if isinstance(u, str) else str(u if u is not None else ""))
+
+
+@functools.lru_cache(maxsize=4096)
+def _unit_class_cached(u: str) -> Optional[str]:
     t = str(u or "").strip().lower().replace(" ", "").replace("³", "3").replace("hr", "h")
     t = t.replace("°", "°").replace("deg", "deg")
     if not t:
@@ -1353,7 +1905,17 @@ def _unit_class(u: Optional[str]) -> Optional[str]:
     return None
 
 
+@functools.lru_cache(maxsize=4096)
+def _kind_classes_cached(text: str) -> frozenset:
+    return frozenset(_kind_classes_uncached(text))
+
+
 def _kind_classes(text: str) -> set:
+    """A fresh set each call: callers mutate the result, so the cache must not hand out its own."""
+    return set(_kind_classes_cached(str(text or "")))
+
+
+def _kind_classes_uncached(text: str) -> set:
     out = set()
     for k, rx in _CLASS_WORDS:
         if rx.search(text or ""):
@@ -1438,7 +2000,14 @@ def _plant_rows(g: "_Grounding") -> List[Dict[str, Any]]:
     rows = _input_rows(g)
     if g.index is not None:
         seen = {name_key(r["name"]) for r in rows}
-        for r in g.index.input_rows():
+        # The plant's STANDARD, for the same reason the convention uses it: these rows decide
+        # whether the plant measures a power or a volume flow at all (R242/R243), and that must
+        # not turn on which asset the historian listed first.
+        try:
+            plant = g.index.standard_rows(_unit_class)
+        except Exception:                            # noqa: BLE001
+            plant = g.index.input_rows()
+        for r in plant:
             if name_key(r["name"]) not in seen:
                 seen.add(name_key(r["name"]))
                 rows.append(r)
@@ -1739,6 +2308,19 @@ def _norm_ref(s: Any) -> str:
     return t.strip("'\" ")
 
 
+def _ref_dataset(s: Any) -> Optional[str]:
+    """The DATASET of a `tag("ds", "name")` reference, or None.
+
+    `_norm_ref` deliberately returns the bare name - every caller wants that - and in doing so
+    threw the dataset away at the one moment it was known. Parsed with the same expression, so
+    the two cannot disagree about what a reference looks like."""
+    t = " ".join(_cs.fold_text(str(s or "")).split())
+    m = re.match(r"""^tag\(\s*(["'])((?:(?!\1).)*)\1(?:\s*,\s*(["'])((?:(?!\3).)*)\3)?\s*\)$""", t)
+    if not m or m.group(4) is None:
+        return None                                  # tag("name") names no dataset
+    return (m.group(2) or "").strip() or None
+
+
 # Separators a model may put between a tag's dataset and its name when it echoes a listed tag
 # ("Demo L1-PA.BRG-TEMP", "Demo.L1-PA.BRG-TEMP", "Demo/…", "Demo: …", "Demo, …").
 _DS_SEPS = (" ", ".", "/", ":", ",", ", ", ": ", " / ", " - ", " — ")
@@ -1766,14 +2348,112 @@ def _listed_name(ref: Any, g: "_Grounding") -> Optional[str]:
     return None
 
 
+# The dimensions the guard enforces, and the crossings allowed inside them. `level` and several
+# other process words still derive no kind at all (_kind_classes), so a need named only that way
+# is unenforced however it is mapped - a separate gap, not closed here.
+# `length`, `volume` and `mass` are deliberately NOT here: "head" is read in metres on one site
+# and in kPa on the next, and the same holds for a level or a vibration, so enforcing them would
+# refuse correct drafts. They still appear in `want`, so they satisfy the check when they match.
+_CHECKED_KINDS = frozenset({"power", "energy", "voltage", "pressure", "massflow",
+                            "temperature", "volflow", "percent", "current",
+                            "ph", "conductivity", "frequency", "rotspeed", "torque",
+                            "density", "speed", "accel",
+                            "viscosity", "turbidity", "concentration", "salinity",
+                            # A class is only enforced if it is named here. Teaching the
+                            # vocabulary a word and forgetting this line gives the guard a kind
+                            # it derives and never checks - which is the state `head` was in for
+                            # two bundles, as a `length` that nothing enforced.
+                            "compressibility"})
+_ALLOW_KINDS = frozenset({
+    ("volflow", "percent"),      # a flow in % is the plant's flow (totals in %·h)
+    ("massflow", "percent"),     # the same, for a mass flow
+    ("power", "energy"),         # a rate taken off a total
+    # Deliberately NOT ("percent", "volflow"). It was added for symmetry with the first line and
+    # was never earned: the reason there is that a PLANT may report its flow in %, which licenses
+    # a flow need met by a % tag - not a percentage need met by an m3/h tag. The asymmetry showed
+    # up the moment `level` gained a kind: level includes `percent`, so the pair quietly accepted
+    # a level need bound to a flow tag.
+})
+
+
+def _norm_unit(u: Any) -> str:
+    return _thr.norm_unit(u)
+
+
+MAX_SITE_ROWS = _thr.MAX_SITE_ROWS
+
+
+def _site_rows(g: "_Grounding") -> List[Dict[str, Any]]:
+    """The rows the plant's convention is learned from.
+
+    The scope's own rows were what this first used, and a narrow scope sees very few: a calc
+    drafted on one element knows that element's attributes and little else, so a plant that
+    reads head in metres everywhere looked like a plant with no convention at all. The INDEX
+    carries every template attribute bound anywhere plus every tag, it is already built and
+    cached for the request, and a convention is a property of the plant rather than of the scope
+    - so take it when it is there and fall back to the scope's rows when it is not."""
+    idx = getattr(g, "index", None)
+    if idx is not None:
+        try:
+            # Held to the plant's STANDARD, not merely to what is in use: one mis-scaled
+            # transmitter must not make the other nine unenforceable.
+            rows = list(idx.standard_rows(_unit_class))
+            if rows:
+                return rows
+            rows = list(idx.input_rows())
+            # A modelled-but-not-yet-wired attribute still says what this plant reads that
+            # quantity in. Where a tag IS bound its units are the truth, and those rows are not
+            # repeated, so a declaration that disagrees with its tag cannot widen the convention
+            # into accepting both.
+            rows += [r for r in idx.declared_only_rows()]
+            if rows:
+                return rows
+        except Exception:                            # noqa: BLE001
+            pass
+    try:
+        return _input_rows(g)
+    except Exception:                                # noqa: BLE001
+        return []
+
+
+def _site_units(g: "_Grounding", quantity: str) -> Tuple[set, List[str]]:
+    return _thr.site_units(_site_rows(g), quantity, _unit_class)
+
+
+# How many of the plant's own attributes must carry a quantity's word before their agreement is
+# allowed to overrule the static dimension vocabulary. Two is the smallest number that is not an
+# anecdote: one attribute in an odd unit is far more likely to be a mis-scaled transmitter than
+# a convention, and that is exactly the case `unit_standard` exists to report rather than obey.
+MIN_OVERRIDE_SUPPORT = 2
+
+
 def _missing_needs(needs: List[Dict[str, Any]], g: "_Grounding") -> List[Dict[str, Any]]:
     """The needs nothing listed holds: null, a name that is not listed, or a listed name whose
     units are of another kind than the need's (a current mapped to a power). Each:
-    {quantity, attribute, why}."""
+    {quantity, attribute, why}.
+
+    The plant's rows are read ONCE here, not once per need. r34 made the per-site check run for
+    every need rather than only the unteachable ones, and left it calling `_site_rows` inside the
+    loop - so a draft with ten needs rebuilt the plant's standard ten times, each a full pass
+    over every row with a unit classified per row. On a 2,000-row plant that was 164 ms of
+    repeated work on the hot path of every draft. The rows cannot change inside one call, so the
+    scan is lifted out and each quantity's answer is kept."""
     out = []
+    site_rows = _site_rows(g)
+    _site_seen: Dict[str, Tuple[set, List[str], int]] = {}
+
+    def _site_view(rows: Sequence[Dict[str, Any]], quantity: str) -> Tuple[set, List[str], int]:
+        key = name_key(str(quantity or ""))
+        hit = _site_seen.get(key)
+        if hit is None:
+            hit = _thr.site_support(rows, quantity, _unit_class)
+            _site_seen[key] = hit
+        return hit
+
     for n in needs:
         q = _clean(n.get("quantity"), 80)
         a = n.get("attribute")
+        raw_ref = a if isinstance(a, str) else None
         a = _norm_ref(a) if isinstance(a, str) and a.strip() and a.strip().lower() != "null" else None
         if a is None:
             if _NOT_DATA_RE.search(q):
@@ -1784,15 +2464,85 @@ def _missing_needs(needs: List[Dict[str, Any]], g: "_Grounding") -> List[Dict[st
         if listed is None:
             out.append({"quantity": q, "attribute": a, "why": f"{a} is not in this plant"})
             continue
-        units, ptype = g.units_of(listed)
+        # Which DATASET, when more than one holds this name. A site running two collectors, or a
+        # live dataset beside a simulation one, is ordinary - and the two points can differ in
+        # units and in meaning. Resolving by name alone took the first and checked the need
+        # against the wrong point's units, which accepted a flow need on a tag reading percent.
+        ds = _ref_dataset(raw_ref)
+        # Not every grounding carries points (a template scope need not), so this asks rather
+        # than assumes - the same way the index is reached everywhere else in this module.
+        _dsf = getattr(g, "datasets_of", None)
+        holders = list(_dsf(listed)) if callable(_dsf) else []
+        if ds and holders and name_key(ds) not in {name_key(h) for h in holders}:
+            out.append({"quantity": q, "attribute": a, "rule": "dataset.unknown",
+                        "why": f"no dataset called '{ds}' holds {listed}; this plant has it in "
+                               f"{_join([repr(h) for h in holders[:3]])}"})
+            continue
+        if not ds and len(holders) > 1:
+            units_by = []
+            for h in holders[:3]:
+                u, _pt = g.units_of(listed, h)
+                units_by.append(f"'{h}'" + (f" ({unit_display(u)})" if u else ""))
+            out.append({"quantity": q, "attribute": a, "rule": "dataset.ambiguous",
+                        "why": f"{len(holders)} datasets hold a tag called {listed} - "
+                               f"{_join(units_by)} - so which one is meant has to be said, not "
+                               f"guessed"})
+            continue
+        try:
+            units, ptype = g.units_of(listed, ds)
+        except TypeError:                            # a grounding whose units_of takes a name only
+            units, ptype = g.units_of(listed)
         want = _kind_classes(str(n.get("unit_kind") or "")) or _kind_classes(q)
         got = _unit_class(units)
-        # volflow is not strict: a flow in % is the plant's flow (totals in %·h); a volume the
-        # request names in m3 is the dimension guard's (R232(3)).
-        strict = {"power", "energy", "voltage", "pressure", "massflow"}
-        if want & strict and got and got not in want and not (got == "energy" and "power" in want):
-            out.append({"quantity": q, "attribute": a,
-                        "why": f"{a} is in {unit_display(units)}, not {_an(q)}"})
+        # The guard used to derive the kind correctly and then enforce only five of them, so a
+        # need the model mapped onto another dimension entirely was accepted: a flow need bound
+        # to a kPa pressure tag, a temperature need bound to an m3/h flow tag. The reason given
+        # was that "volflow is not strict" because a flow in % is the plant's flow (totals in
+        # %·h) - but that argues for allowing ONE PAIR, not for never checking the dimension.
+        # So the crossings are named, each for a reason, and anything else of a known kind must
+        # match. A unit this does not classify still yields no `got` and is not second-guessed.
+        if want & _CHECKED_KINDS and got and got not in want and not any((w, got) in _ALLOW_KINDS
+                                                                        for w in want):
+            # ...unless this plant's own convention says otherwise. The vocabulary describes a
+            # word in general; the plant describes it HERE, and r34 made that the stated order
+            # of authority - but only after the static guard had already refused and moved on,
+            # so the plant was never asked in the one case where it most clearly knows. A plant
+            # whose every head attribute is read as a percentage of rated head had its OWN
+            # attribute, the one literally named Head, refused as "not a head".
+            #
+            # Three conditions, all required, so one stray attribute cannot unlock it: the bound
+            # attribute carries the quantity's own word, the plant is UNANIMOUS about the class
+            # it reads that word in, and the tag is in that class. An unrelated tag can never be
+            # rescued this way, and neither can a plant that is split.
+            site, site_raw, support = _site_view(site_rows, q)
+            if not (support >= MIN_OVERRIDE_SUPPORT and site == {got}
+                    and _cs.names_quantity(listed, q)):
+                out.append({"quantity": q, "attribute": a,
+                            "why": f"{a} is in {unit_display(units)}, not {_an(q)}"})
+                continue
+        # Then ask the plant, whatever the vocabulary had to say. This used to run only when the
+        # static vocabulary was silent, which made the per-site convention protect exactly the
+        # quantities nobody had taught it - and stop protecting a word the moment someone did.
+        # Teaching it `head` is what exposed that: head is read either as a height or as the
+        # pressure that height exerts, so a kPa tag satisfies the dimension check, and on a plant
+        # that reads every head in metres the binding was then accepted in silence. For a word
+        # spanning two dimensions the plant's own usage is the ONLY thing that can choose between
+        # them, and it is the more specific authority in every other case too.
+        #
+        # This does not turn into a conversion nag: `contradicts_site` asks whether the tag's
+        # CLASS is one the plant uses for the word, so a degF tag on a plant that reads degC is
+        # still a temperature and stays quiet. It fires where the dimension is one this plant
+        # does not use for this quantity.
+        if str(units or "").strip():
+            site, site_raw, _support = _site_view(site_rows, q)
+            # Acceptable if the tag's CLASS is one the plant uses for this word, or - for a word
+            # nothing classifies - if the unit string itself is one the plant uses. Asking only
+            # about classes would have had nothing to say about turbidity in NTU.
+            if _thr.contradicts_site(units, got, site, site_raw):
+                reads = _join([unit_display(u) for u in site_raw[:3]]) or "another unit"
+                out.append({"quantity": q, "attribute": a,
+                            "why": f"{a} is in {unit_display(units)}; this plant reads "
+                                   f"{q} in {reads}"})
     return out
 
 
@@ -1809,8 +2559,10 @@ def _body_reads(body: str, outputs: Sequence[Any]) -> List[str]:
         reads.append(t)
     for m in re.finditer(r'tag\(\s*"([^"]*)"(?:\s*,\s*"([^"]*)")?\s*\)', stripped):
         reads.append(m.group(2) if m.group(2) is not None else m.group(1))
-    outs = {name_key(o.get("attribute")) for o in outputs or [] if isinstance(o, dict)
-            and isinstance(o.get("attribute"), str)}
+    # `outputs` arrives from the MODEL's reply, so it is whatever the model said. A number
+    # there used to raise "'int' object is not iterable" and come back as a refusal.
+    outs = {name_key(o.get("attribute")) for o in (outputs if isinstance(outputs, (list, tuple)) else ())
+            if isinstance(o, dict) and isinstance(o.get("attribute"), str)}
     return _dedupe(r for r in reads if name_key(r) not in outs)
 
 
@@ -1989,12 +2741,43 @@ async def draft_calc(request: str, *, ground: Any, validate: Optional[Callable[.
     keep}` or `{ok: False, code: bad_request | too_broad | no_draft | llm_unavailable, error,
     problems, understood, notes}`. Nothing is saved."""
     t0 = time.monotonic()
+    _sp = _Spend()
+    _tok = _SPEND.set(_sp)
     try:
         res = await _draft_calc(request, ground=ground, validate=validate, llm_call=llm_call,
                                 current=current, context=context, model=model)
     except Exception as e:  # never raises (task_authoring's rule); a bug is a visible failure
-        res = _fail("no_draft", f"drafting failed: {type(e).__name__}: {e}")
+        # ...but a bug is not a REFUSAL. This answered `no_draft` for forty-six bundles, which is
+        # the same code and the same 422 as a considered "I can't draft that", so a crash was
+        # indistinguishable from the engine working. The traceback goes to the local log, where
+        # it is the difference between a type name and a file and line.
+        res = _fail("internal_error", f"drafting failed: {type(e).__name__}: {e}",
+                    reason=INTERNAL_REASON)
+        res["traceback"] = _tb.format_exc()
+    try:
+        _SPEND.reset(_tok)
+    except Exception:                                # noqa: BLE001
+        pass
+    # Where the seconds went, on the ANSWER as well as the log: the tool asking "why did that
+    # take 150 s" is reading answers.
+    # On EVERY answer - see the matching note in display_authoring. `_fail` here takes `authoring`
+    # but almost no caller passes it, so the slow failures carried no numbers either.
+    try:
+        if not isinstance(res.get("authoring"), dict):
+            res["authoring"] = {}
+        res["authoring"]["spent"] = _sp.as_dict(time.monotonic() - t0)
+        res["authoring"].setdefault("elapsed_s", round(time.monotonic() - t0, 3))
+    except Exception:                                # noqa: BLE001 - never costs the draft
+        pass
     # R246: one local JSON line per request (never the network; never raises).
+    # The rule ids go on the answer as well as into the log, so a caller can see which
+    # guards spoke without reading the log file. `notes` stays a list of plain strings.
+    try:
+        fired = _cs.rules_fired(res.get("notes"))
+        if fired:
+            res["note_rules"] = fired
+    except Exception:                            # noqa: BLE001
+        pass
     _dlog.record(request, context, res, time.monotonic() - t0)
     return res
 
@@ -2020,10 +2803,13 @@ async def _draft_calc(request: str, *, ground: Any, validate: Optional[Callable[
     fixed_name: Optional[str] = _clean(ctx.get("name"), 200) or None
     scope = _scope_of(ctx, current)
     if calc_id is not None:
+        _c0 = time.monotonic()
         try:
             c = await _g(ground.calc, calc_id)
         except Exception as e:
             return _fail("bad_request", f"could not read PremHist to ground the request: {e}")
+        finally:
+            _spent("ground_s", time.monotonic() - _c0)
         if not isinstance(c, dict):
             return _fail("bad_request", f"calc {calc_id} does not exist")
         cs = _scope_of({"scope": c.get("scope")}, None)
@@ -2038,7 +2824,9 @@ async def _draft_calc(request: str, *, ground: Any, validate: Optional[Callable[
 
     # R239-R242: the whole plant, read once (best effort: None turns every plant-wide step off).
     try:
+        _g0 = time.monotonic()
         index = await _cs.build_index(ground)
+        _spent("ground_s", time.monotonic() - _g0)
     except Exception:
         index = None
     if index is not None and index.truncated:
@@ -2046,8 +2834,10 @@ async def _draft_calc(request: str, *, ground: Any, validate: Optional[Callable[
         # the plant-wide steps below - the scope plan, the formula checks, the plant-wide source
         # search - ran on the part of the plant that was read, so an asset past the cap is not
         # offered and is not refused either.
-        notes.append(f"this plant is larger than one draft reads ({_cs.MAX_INDEX_ELEMENTS} elements): "
-                     "the scope and source suggestions cover the part that was read")
+        notes.append(_cs.note(
+            "plant.truncated",
+            f"this plant is larger than one draft reads ({_cs.MAX_INDEX_ELEMENTS} elements): "
+            "the scope and source suggestions cover the part that was read"))
     if scope is None and index is None and scope_try is None:
         return _fail("bad_request", "choose what the calc runs on first (a template, an element or "
                                     "a site's points)")
@@ -2058,11 +2848,41 @@ async def _draft_calc(request: str, *, ground: Any, validate: Optional[Callable[
     # changed (the viewer asked for exactly this, so it is not a silent change).
     if scope_try is not None:
         st = _scope_of({"scope": scope_try}, None)
-        if not await _scope_exists(ground, st):
+        _s0 = time.monotonic()
+        try:
+            _exists = await _scope_exists(ground, st)
+        finally:
+            _spent("ground_s", time.monotonic() - _s0)
+        if not _exists:
             return _fail("bad_request", f"the scope {json.dumps(st)} does not exist")
         same = _cs.scope_key(st) == _cs.scope_key(scope)
-        res = await _attempt(request, scope=st, current=current if same else None,
+        # Accepting a PROPOSAL is the common case here, and `current` is then the very document
+        # the person just read - drafted, checked and read back for this exact scope. It used to
+        # be thrown away (`current if same else None`) because the scope was changing, so the
+        # engine drafted the request again from nothing. The model is not deterministic: the same
+        # request has produced "Hourly Flow Average" and "Hourly Flow Avg", with the trigger's
+        # offset appearing and disappearing. The person therefore reviewed one calc and approved
+        # another, with nothing saying so - which is the whole family of defect this package
+        # exists to find.
+        #
+        # So a document already drafted FOR the clicked scope is kept and shown to the model as
+        # the calc in hand, which is what `current` means everywhere else.
+        reviewed = current if isinstance(current, dict) else None
+        if reviewed is not None and not same:
+            doc_scope = _scope_of(reviewed, None)
+            if doc_scope is None or _cs.scope_key(doc_scope) != _cs.scope_key(st):
+                reviewed = None                      # a document for some other scope: not this
+        keep_doc = current if same else reviewed
+        res = await _attempt(request, scope=st, current=keep_doc,
                              calc_id=calc_id if same else None, notes=list(notes), **common)
+        # ...and if it came back different anyway, say so. The engine cannot promise the model
+        # repeats itself; it can refuse to let a substitution pass unmentioned.
+        if reviewed is not None and isinstance(res.get("document"), dict):
+            if _doc_fingerprint(res["document"]) != _doc_fingerprint(reviewed):
+                res["notes"] = _dedupe(list(res.get("notes") or []) + [_cs.note(
+                    "scope.redrafted",
+                    "this was drafted again for the scope you chose and came back DIFFERENT from "
+                    "the draft you read - check the body and the readback before approving")])
         if res.get("ok") and not same:
             res["scope_change"] = {"from": scope, "to": st, "label": _cs.label_of(index, st),
                                    "from_label": _cs.label_of(index, scope)}
@@ -2076,6 +2896,14 @@ async def _draft_calc(request: str, *, ground: Any, validate: Optional[Callable[
     gap = _physics_gap(request, g0) if index is not None else None
     if gap is not None:
         reason = _refusal_reason(gap["topic"], gap["needs"], gap["facts"])
+        # TAGGED. On a real plant this refused "the average bearing temperature in cubic metres
+        # per hour" with exactly the right sentence - "bearing Temp is in degC, and there is no
+        # attribute for volume flow in m3/h" - under a row reading "no rule fired". The guard
+        # worked and nothing could count it, which is how a guard ends up being reported as one
+        # that has never fired.
+        notes = list(notes) + [_cs.note(
+            "quantity.unrelated",
+            "the request asks for quantities this plant cannot relate to one another")]
         return _fail("no_draft", reason, reason=reason, missing=gap["missing"],
                      suggestions=_suggestions(g0, request + " " + " ".join(gap["missing"])), notes=notes)
     plan = _cs.plan_scope(request, scope, index)
@@ -2252,6 +3080,21 @@ def _public(res: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in res.items() if not k.startswith("_")}
 
 
+def _doc_fingerprint(doc: Any) -> str:
+    """What makes two drafts the same calc, for telling a person their draft changed.
+
+    Only the parts that decide what it COMPUTES and where it writes: a different id, version or
+    description is not a different calc, and flagging those would train people to ignore the
+    note."""
+    if not isinstance(doc, dict):
+        return ""
+    keep = {k: doc.get(k) for k in ("name", "kind", "body", "outputs", "trigger", "scope", "chart")}
+    try:
+        return json.dumps(keep, sort_keys=True, default=str)
+    except Exception:                                # noqa: BLE001
+        return repr(keep)
+
+
 def _as_proposal(res: Dict[str, Any], prop: Dict[str, Any], from_scope: Optional[Dict[str, Any]],
                  index: Optional[_cs.PlantIndex]) -> Dict[str, Any]:
     """R240: a valid draft for a scope the person did not pick is a PROPOSAL, never applied
@@ -2287,8 +3130,17 @@ def _choose_result(plan: "_cs.Plan", scope: Optional[Dict[str, Any]], index: Opt
     else:
         q = "What should it run on: " + "; ".join(labels) + "?"
     keep = {"scope": scope, "label": _cs.label_of(index, scope)} if scope is not None else None
+    # plan.note carries what the question itself cannot say - that the name matched more assets
+    # than are being offered. Dropping it left the person with a short list and no hint of that.
+    out_notes = list(notes) + ([plan.note] if getattr(plan, "note", None) else [])
+    # Same gap as threshold.unstated: this rule was registered and referenced NOWHERE, so no
+    # answer could ever carry its id and the report's "which guards have fired" was measuring
+    # against a list holding an id nothing could produce.
+    out_notes.append(_cs.note("scope.collision",
+                              "that name is carried by more than one asset, so the scope is a "
+                              "question rather than a guess"))
     return {"ok": False, "code": "choose_scope", "kind": "ambiguous", "error": q, "reason": q, "choices": plan.choices,
-            "keep": keep, "problems": [], "understood": None, "notes": _dedupe(notes), "missing": [],
+            "keep": keep, "problems": [], "understood": None, "notes": _dedupe(out_notes), "missing": [],
             "suggestions": []}
 
 
@@ -2299,10 +3151,18 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
                    notes: List[str]) -> Dict[str, Any]:
     """One draft for one scope: ground, plausibility, the model + PremHist repair loop, the result
     (the C4 flow as it was; `_missing` = the needs nothing in the scope holds, for R242)."""
+    # `ground_s` counted `build_index` and NOT this, although this is the per-scope plant read and
+    # runs once per attempt (up to three times, when a scope is retried). The seconds landed in
+    # `other_s`, where they read as overhead rather than as the plant being slow - so the first
+    # breakdown anyone collected would have pointed at the wrong phase. Found by listing every
+    # await in the drafting body against the timed regions, not by reading the code again.
+    _g0 = time.monotonic()
     try:
         g = await _ground(ground, scope, request, index)
     except Exception as e:
         return _fail("bad_request", f"could not read PremHist to ground the request: {e}")
+    finally:
+        _spent("ground_s", time.monotonic() - _g0)
     if not g.catalog.get("functions"):
         return _fail("bad_request", "PremHist did not return its calc catalog")
     if "template" in scope and g.element_count == 0:
@@ -2314,6 +3174,14 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
     gap = _physics_gap(request, g)
     if gap is not None:
         reason = _refusal_reason(gap["topic"], gap["needs"], gap["facts"])
+        # TAGGED. On a real plant this refused "the average bearing temperature in cubic metres
+        # per hour" with exactly the right sentence - "bearing Temp is in degC, and there is no
+        # attribute for volume flow in m3/h" - under a row reading "no rule fired". The guard
+        # worked and nothing could count it, which is how a guard ends up being reported as one
+        # that has never fired.
+        notes = list(notes) + [_cs.note(
+            "quantity.unrelated",
+            "the request asks for quantities this plant cannot relate to one another")]
         return _fail("no_draft", reason, reason=reason, missing=gap["missing"],
                      suggestions=_suggestions(g, request + " " + " ".join(gap["missing"])), notes=notes)
 
@@ -2369,29 +3237,63 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
     last_obj: Optional[Dict[str, Any]] = None
     last_problems: List[Dict[str, Any]] = []
     calls = 0
+    slowest_call_s = 0.0                             # what this model has actually needed, so far
     best: Optional[Dict[str, Any]] = None            # a valid draft that still had a repairable warning
     out_of_time = False
-    ceiling = _round_ceiling_s()
     for attempt in range(1, MAX_TRIES + 1):
         # A repair round must be able to FINISH inside the budget, not merely start inside it.
-        if attempt > 1 and time.monotonic() + ceiling > t0 + TOTAL_BUDGET_S:
-            out_of_time = True
-            break
+        #
+        # That rule was right and the arithmetic made it absolute: one round's worst case is the
+        # per-call timeout plus its retry - 162 s at the shipped 120 s - against a 150 s budget,
+        # so `now + 162 > t0 + 150` held even when the first call had taken 30 s. No repair round
+        # could EVER start, on any plant, at any speed; MAX_TRIES was dead and every draft
+        # PremHist rejected came back a failure that one round would have fixed. Seven real
+        # requests reported `repairs: 0`, and that was not luck.
+        #
+        # So a repair is given the time that is actually LEFT, as its own per-call timeout, and
+        # runs only while that is enough to be worth starting. The budget is still never
+        # exceeded - it is now the thing bounding the call rather than the thing forbidding it.
+        call_timeout: Optional[int] = None
+        if attempt > 1:
+            left = (t0 + TOTAL_BUDGET_S) - time.monotonic() - REPAIR_MARGIN_S
+            room = _repair_room(left, slowest_call_s)
+            if room is None:
+                out_of_time = True
+                break
+            call_timeout = room
         sent = [dict(m) for m in convo]
         try:
             calls += 1
-            res = llm_call(sent, format=DRAFT_SCHEMA, model=str(model), temperature=0,
-                           options={"num_predict": NUM_PREDICT})
+            kw = {"options": {"num_predict": NUM_PREDICT}}
+            if call_timeout is not None:
+                kw["timeout_s"] = call_timeout
+            _c0 = time.monotonic()
+            res = llm_call(sent, format=DRAFT_SCHEMA, model=str(model), temperature=0, **kw)
             if inspect.isawaitable(res):
                 res = await res
+            _took = time.monotonic() - _c0
+            slowest_call_s = max(slowest_call_s, _took)
+            _spent("model_s", _took)
         except Exception as e:
-            if best is not None:
+            # `best` holds a VALID draft, and the reason a repair round is running at all is
+            # that the draft was NOT valid - so on the path this actually takes, best is None
+            # and this returned llm_unavailable, discarding attempt 1's draft and the problems
+            # PremHist had already found in it. The model was not unavailable; it answered once
+            # and we threw that away. Before r43 the round never started and those problems were
+            # reported, so the repair loop coming alive made this strictly worse on a slow plant.
+            if best is not None or last_obj is not None or last_problems:
+                out_of_time = True
+                notes.append("the repair round did not finish in the time left; this is the "
+                             "draft from before it, with what PremHist said about it")
                 break
             return _fail("llm_unavailable", f"the local model did not answer: {type(e).__name__}: {e}",
                          notes=notes)
         content = _content_of(res)
         if content.strip().startswith(_OLLAMA_TIMEOUT_SENTINEL):
-            if best is not None:
+            if best is not None or last_obj is not None or last_problems:
+                out_of_time = True
+                notes.append("the repair round did not finish in the time left; this is the "
+                             "draft from before it, with what PremHist said about it")
                 break
             return _fail("llm_unavailable", "the local model did not answer: "
                          + content.strip().splitlines()[0], notes=notes)
@@ -2417,14 +3319,66 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
         else:
             last_obj = obj
             if isinstance(obj.get("cannot"), str) and obj["cannot"].strip():
-                notes.append("the assistant noted: " + _clean(obj["cannot"], 300))
+                # ONE note, about the draft the person is actually shown. This appended per
+                # attempt, which cost nothing while the repair loop could not run and started
+                # costing the moment it could: the first real repair on a plant produced
+                #
+                #   the assistant noted: ... Use a new attribute like 'Flow Hourly Avg' instead.
+                #   the assistant noted: ... Use a new attribute like 'Flow 2' instead.
+                #
+                # two suggestions about two bodies, only the second of which exists by the time
+                # the person reads them. _dedupe cannot see it; the texts differ.
+                notes[:] = [n for n in notes if not str(n).startswith(_ASSISTANT_NOTE)]
+                notes.append(_ASSISTANT_NOTE + _clean(obj["cannot"], 300))
             doc = _build_document(obj, scope, current, fixed_name)
             _fold_document(doc, g)
             guard = _limit_guard(doc, request)
             if guard:
-                notes.append(guard)
+                notes.append(_cs.note("limits.sqc", guard))
+            notes.extend(_state_notes(doc, g))
+            notes.extend(_binding_preference_notes(_needs_of(obj) or [], g))
+            # The same rule for a threshold in the body: ask, never invent. Before validate,
+            # because PremHist would accept the draft and the number would ship.
+            raw_units = None
+            for n in (_needs_of(obj) or []):
+                a = n.get("attribute")
+                if isinstance(a, str) and a.strip():
+                    listed = _listed_name(_norm_ref(a), g)
+                    if listed:
+                        raw_units, _pt = g.units_of(listed)
+                        break
+            bad_t = _threshold_guard(doc, request, raw_units)
+            if bad_t:
+                units = f" {unit_display(raw_units)}" if raw_units else ""
+                nums = ", ".join(_fmt_num(t) for t in bad_t)
+                return {
+                    "ok": False, "code": "needs_limits",
+                    "error": (f"the request gives no number, so {nums}{units} would be my "
+                              f"judgement about this plant rather than yours - what value "
+                              f"should count?"),
+                    "reason": (f"the request gives no number, so {nums}{units} would be my "
+                               f"judgement about this plant rather than yours - what value "
+                               f"should count?"),
+                    "document": None, "problems": [],
+                    "missing": [f"the{units or ''} value to compare against".strip()],
+                    "suggestions": [], "understood": _understood(obj),
+                    "intent": _clean(obj.get("intent"), 2000),
+                    # TAGGED. A rule whose action is `refuse` has no note of its own, so
+                    # `rules_fired` - which reads note ids - saw nothing, and the report counted
+                    # a guard that had just refused correctly on a real plant as never fired.
+                    # Observed: "flag when the bearing temperature is hot" came back
+                    # needs_limits with the right reason, under a row reading "no rule fired".
+                    "notes": _dedupe(notes + [_cs.note(
+                        "threshold.unstated",
+                        "limits are chosen by a person, from a period of stable operation")]),
+                    "seconds": round(time.monotonic() - t0, 3),
+                    "authoring": {"kind": "llm_proposed", "model": str(model), "run_id": run_id,
+                                  "model_calls": calls},
+                }
             try:
+                _v0 = time.monotonic()
                 v = await _g(validate, doc, calc_id)
+                _spent("validate_s", time.monotonic() - _v0)
             except Exception as e:
                 return _fail("bad_request", f"PremHist could not check the draft: {e}",
                              understood=_understood(obj), notes=notes)
@@ -2483,7 +3437,8 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
                 best = candidate                     # valid; one more round may clear the warning
             last_problems = errors or repairable
             feedback = ("PremHist checked that calc and reported:\n"
-                        + "\n".join("- " + _problem_line(p) for p in last_problems[:MAX_PROBLEMS_SENT])
+                        + "\n".join("- " + _problem_line(p, g, doc)
+                                      for p in last_problems[:MAX_PROBLEMS_SENT])
                         + "\nFix exactly these problems. Reply with the WHOLE corrected JSON object only.")
         if attempt < MAX_TRIES:
             convo = sent + [{"role": "assistant", "content": content},
@@ -2529,6 +3484,12 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
     authoring = dict(authoring_base, prompt_sha256=_sha(best["sent"]), repairs=best["attempt"] - 1)
     if calls > 1:
         notes.insert(0, f"drafted in {elapsed:.1f} s ({calls} model calls)")
+    # The document has been judged; now what the DATA says about it. `validate` cannot see a
+    # stored sample, so a valid calc may still duplicate one that exists, or sit on an asset that
+    # has raised nothing in a week. Bounded, never fatal, and never a change to the document.
+    _e0 = time.monotonic()
+    evidence = await _evidence(ground, best["doc"], scope, calc_id, index, notes)
+    _spent("evidence_s", time.monotonic() - _e0)
     return {
         "ok": True,
         "document": best["doc"],
@@ -2540,9 +3501,34 @@ async def _attempt(request: str, *, ground: Any, validate: Optional[Callable[...
         "instances": v.get("instances") or [],
         "cost": v.get("cost"),
         "authoring": authoring,
+        "evidence": evidence,
         "notes": _dedupe(notes),
-        "seconds": round(elapsed, 3),
+        "seconds": round(time.monotonic() - t0, 3),
     }
+
+
+async def _evidence(ground: Any, document: Dict[str, Any], scope: Dict[str, Any],
+                    calc_id: Optional[int], index: Optional["_cs.PlantIndex"],
+                    notes: List[str]) -> Optional[Dict[str, Any]]:
+    """`calc_evidence.gather`, with its findings folded into the draft's own notes.
+
+    Swallows everything: a draft that validated is a good answer, and no history read is worth
+    turning it into a failure. `None` when the module is not present or the pass is switched off
+    (`ORCH_CALC_EVIDENCE=0`), which is how `/health` and the selftest can tell the two apart."""
+    try:
+        from . import calc_evidence as _ce
+    except Exception:
+        return None
+    try:
+        if not _ce.enabled():
+            return None
+        ev = await _ce.gather(ground, document=document, scope=scope, calc_id=calc_id, index=index)
+        for n in ev.get("notes") or []:
+            if isinstance(n, str) and n.strip():
+                notes.append(n)
+        return ev
+    except Exception:
+        return None
 
 
 __all__ = ["draft_calc", "preview_grounding", "DRAFT_SCHEMA", "EMPTY_WINDOW_HINT", "MAX_TRIES"]

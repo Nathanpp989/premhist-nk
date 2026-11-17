@@ -328,6 +328,31 @@ if ($viewer.fellback) {
 }
 Write-Host "  Data:            $data"
 Write-Host "  Logs:            $(Join-Path $root 'logs')"
+# Which patched bundle is actually installed. Every start printed the same six healthy parts
+# whatever had been applied, so a successful start could not tell you whether a patch had landed
+# - which is precisely how the aborted r25 run reported success from start to finish while
+# copying a stale bundle. apply-patch.ps1 already drops its manifest in tools\ as the record of
+# what was applied; this reads the one line of it that says which.
+# The dry run writes a run id PremHist keeps, so an operator should be told it is on rather than
+# discovering it from the evidence block of a draft. Silent when off, which is the default.
+if ($env:ORCH_CALC_DRY_RUN) {
+    Write-Host "  Dry run:         ON - each calc draft is also RUN over stored history (writes a run id)" -ForegroundColor Yellow
+}
+$verifyTxt = Join-Path $root 'tools\VERIFY.txt'
+if (Test-Path $verifyTxt) {
+    $bundleLine = Select-String -Path $verifyTxt -Pattern '\(bundle\s+(\S+?)\)' |
+                  Select-Object -First 1
+    if ($bundleLine) {
+        $gen = Select-String -Path $verifyTxt -Pattern '^Generated\s+(\S+)' |
+               Select-Object -First 1
+        $stamp = if ($gen) { " of $($gen.Matches[0].Groups[1].Value)" } else { "" }
+        Write-Host "  Patched files:   bundle $($bundleLine.Matches[0].Groups[1].Value)$stamp"
+    } else {
+        Write-Host "  Patched files:   tools\VERIFY.txt names no bundle" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  Patched files:   none applied (no tools\VERIFY.txt)" -ForegroundColor Yellow
+}
 Write-Host "  Stop with 'Stop PremHist' (Start menu) or $(Join-Path $root 'stop-premhist-qa.ps1')."
 
 $failed = @($state.Keys | Where-Object { $state[$_] -eq "FAILED" })
